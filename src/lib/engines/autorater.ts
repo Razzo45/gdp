@@ -78,7 +78,7 @@ const Verdicts = AutorateVerdicts;
 
 const Inventory = z.object({ defects: z.array(z.string()).max(18) });
 
-/** Gemini 3 ignores a token budget above 0 and thinks HIGH; LOW is the bound. */
+/** Gemini 3 ignores a token budget above 0 and thinks HIGH. Archives, HTML, and stills stay LOW so the verdict JSON still fits. */
 export const AUTORATE_THINKING_LEVEL = 'LOW' as const;
 /** First ping and the one solo retry share this so the JSON verdict still fits after thinking. */
 export const AUTORATE_OUTPUT_TOKENS = 8192;
@@ -416,8 +416,44 @@ function gradeCallParts(
   return [asked, ...evidenceParts(files, taskContext, inventory, allOutputs, briefs), after, asked];
 }
 
-function acceptVerdict(statement: GradeStatement, evidence: string, files: { outputs: PreparedFile[]; inputs: PreparedFile[] }, firstPing: boolean): boolean {
+function fileOnTimeline(file: PreparedFile): boolean {
+  if (file.parts.some((part) => typeof part !== 'string' && (part.mime.startsWith('video/') || part.mime.startsWith('audio/')))) return true;
+  return /\.(mp4|m4v|mov|webm|mkv|mp3|wav|m4a|aac|flac|ogg|aiff)$/i.test(file.name);
+}
+
+function timelineObservation(files: { outputs: PreparedFile[]; inputs: PreparedFile[] }): boolean {
+  return files.outputs.some(fileOnTimeline) || files.inputs.some(fileOnTimeline);
+}
+
+/** Video and audio need a closer look. HIGH empties the verdict JSON against the output cap. */
+function gradeThinkingLevel(files: { outputs: PreparedFile[]; inputs: PreparedFile[] }): 'LOW' | 'MEDIUM' {
+  return timelineObservation(files) ? 'MEDIUM' : AUTORATE_THINKING_LEVEL;
+}
+
+const WHOLE_DELIVERABLE = /\bat all times\b|\bfree of\b|\bcontains no\b|\brather than\b|\binstead of\b|\bwithout\b/i;
+const WHOLE_QUANTIFIER = /\b(?:all|every|any)\b/i;
+const WHOLE_SCOPE = /\b(?:depicted|depictions|included|across|throughout)\b/i;
+
+function wholeDeliverableClaim(statement: string): boolean {
+  return WHOLE_DELIVERABLE.test(statement) || (WHOLE_QUANTIFIER.test(statement) && WHOLE_SCOPE.test(statement));
+}
+
+function citesInspection(evidence: string): boolean {
+  if (/\b\d{1,2}:\d{2}(?::\d{2})?\b/.test(evidence)) return true;
+  if (/\b(?:pages?|slides?|frames?)\s+\d+/i.test(evidence)) return true;
+  if (/\b(?:at|from|between|around|near)\s+\d+(?:\.\d+)?\s*(?:s|sec|secs|seconds)\b/i.test(evidence)) return true;
+  return /['‘“"][^'’”"\n]{3,}['’”"]/.test(evidence);
+}
+
+const UNCITED_TIMELINE_YES = 'The grade did not cite a moment, page, or quoted check, so this whole-deliverable claim is not a Yes.';
+
+function timelineYesNeedsCitation(statement: string, evidence: string, answer: string, files: { outputs: PreparedFile[]; inputs: PreparedFile[] }): boolean {
+  return answer === 'Yes' && timelineObservation(files) && wholeDeliverableClaim(statement) && !citesInspection(evidence);
+}
+
+function acceptVerdict(statement: GradeStatement, evidence: string, answer: string, files: { outputs: PreparedFile[]; inputs: PreparedFile[] }, firstPing: boolean): boolean {
   if (!evidence) return false;
+  if (timelineYesNeedsCitation(statement.statement, evidence, answer, files)) return false;
   if (!firstPing) return true;
   if (META_NO_STATEMENT.test(evidence)) return false;
   if (!observationMarksUnattached(files) && CLAIMS_UNATTACHED_OR_TRUNCATED.test(evidence)) return false;
@@ -521,13 +557,13 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
     const wanted = new Set(batch.map((s) => s.id));
     const temperature = input.temperature ?? 0.2;
     try {
-      const response = await generateJson({ model, system: AUTORATER_SYSTEM, parts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: AUTORATE_THINKING_LEVEL });
+      const response = await generateJson({ model, system: AUTORATER_SYSTEM, parts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: gradeThinkingLevel(files) });
       record(result, response);
       for (const verdict of response.value.verdicts) {
         const statement = matchStatement(batch, verdict.id);
         if (!statement || !wanted.has(statement.id)) continue;
         const evidence = verdict.evidence.trim();
-        if (!acceptVerdict(statement, evidence, files, true)) continue;
+        if (!acceptVerdict(statement, evidence, verdict.answer, files, true)) continue;
         result.answers[statement.id] = verdict.answer === 'Yes';
         result.evidence[statement.id] = evidence;
         wanted.delete(statement.id);
@@ -545,14 +581,19 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
       const statement = batch.find((s) => s.id === id)!;
       try {
         const retryParts = gradeCallParts(files, input.taskContext, inventoryRelevantTo([statement], inventory), entry.allOutputs, entry.briefs, [statement]);
-        const response = await generateJson({ model, system: AUTORATER_SYSTEM, parts: retryParts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: AUTORATE_THINKING_LEVEL });
+        const response = await generateJson({ model, system: AUTORATER_SYSTEM, parts: retryParts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: gradeThinkingLevel(files) });
         record(result, response);
         const verdict = response.value.verdicts.find((v) => matchStatement([statement], v.id)) ?? response.value.verdicts[0];
         if (!verdict) throw new GeminiError('invalid_output', 'Gemini returned no verdict for the statement.');
         const evidence = verdict.evidence.trim();
         if (!evidence) throw new GeminiError('invalid_output', 'Gemini returned a verdict with no evidence.');
-        result.answers[id] = verdict.answer === 'Yes';
-        result.evidence[id] = evidence;
+        if (timelineYesNeedsCitation(statement.statement, evidence, verdict.answer, files)) {
+          result.answers[id] = false;
+          result.evidence[id] = UNCITED_TIMELINE_YES;
+        } else {
+          result.answers[id] = verdict.answer === 'Yes';
+          result.evidence[id] = evidence;
+        }
       } catch (error) {
         result.errors[id] = error instanceof GeminiError ? error.message : 'Grading failed.';
       }
