@@ -5,7 +5,7 @@ import { and, eq, gt, lte } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '@/db/client';
 import { geminiFiles, geminiFileUses } from '@/db/schema';
-import { cachedGeminiUriDecision } from '@/domain/geminiFileCache';
+import { cachedGeminiUriDecision, stagedAttachMime, stagedUploadName } from '@/domain/geminiFileCache';
 import { shouldRetryWithoutSchema } from '@/domain/geminiSchema';
 import { env, geminiMockEnabled } from '@/lib/env';
 import { AdaptiveAdmission, type AdmissionOptions, type AdmissionSnapshot } from './admission';
@@ -469,12 +469,16 @@ export async function mediaPart(input: { bytes?: Uint8Array; mime: string; sha25
   if (input.bytes && shouldInlineMedia(input.mime, input.bytes.byteLength, { stage: input.stage })) {
     return { kind: 'inline', mime: input.mime, data: Buffer.from(input.bytes).toString('base64'), label: input.label };
   }
-  const uri = input.bytes ? await stagedFileUri({ ...input, bytes: input.bytes }) : await lookupActiveFileUri(input.sha256);
-  if (!uri) throw new GeminiError('transport', `${input.name} is not staged yet and no bytes were provided to upload it.`);
-  return { kind: 'uri', mime: input.mime, data: uri, label: input.label };
+  const staged = input.bytes ? await stagedFileUri({ ...input, bytes: input.bytes }) : await lookupActiveFileUri(input.sha256);
+  if (!staged) throw new GeminiError('transport', `${input.name} is not staged yet and no bytes were provided to upload it.`);
+  const attached = stagedAttachMime(input.mime, staged.mime);
+  if (attached.drop) throw new GeminiError('transport', `${input.name} is staged as ${staged.mime}, which does not match ${input.mime}.`);
+  return { kind: 'uri', mime: attached.mime, data: staged.uri, label: input.label };
 }
 
-const stagingInFlight = new Map<string, Promise<string>>();
+type StagedHandle = { uri: string; mime: string };
+
+const stagingInFlight = new Map<string, Promise<StagedHandle>>();
 
 const TASK_OWNER = /^task:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
@@ -507,7 +511,7 @@ export async function dropGeminiFile(uri: string): Promise<void> {
 }
 
 /** Live Files API URI for this content hash, or null if we must upload. */
-export async function lookupActiveFileUri(digest: string): Promise<string | null> {
+export async function lookupActiveFileUri(digest: string): Promise<StagedHandle | null> {
   const database = db();
   const soon = new Date(Date.now() + 10 * 60_000).toISOString();
   const cached = (
@@ -521,18 +525,19 @@ export async function lookupActiveFileUri(digest: string): Promise<string | null
   try {
     const file = await ai().files.get({ name: geminiFileName(cached.uri) });
     const decision = cachedGeminiUriDecision({ getFailed: false, state: file.state != null ? String(file.state) : null, uri: file.uri });
-    if (decision === 'use') return file.uri ?? cached.uri;
-    if (decision === 'keep') return cached.uri;
+    const mime = file.mimeType || cached.mime;
+    if (decision === 'use') return { uri: file.uri ?? cached.uri, mime };
+    if (decision === 'keep') return { uri: cached.uri, mime: cached.mime };
   } catch (error) {
     const status = typeof (error as { status?: unknown })?.status === 'number' ? (error as { status: number }).status : undefined;
-    if (cachedGeminiUriDecision({ getFailed: true, status }) === 'keep') return cached.uri;
+    if (cachedGeminiUriDecision({ getFailed: true, status }) === 'keep') return { uri: cached.uri, mime: cached.mime };
   }
   await dropGeminiFile(cached.uri).catch(() => undefined);
   await database.delete(geminiFiles).where(eq(geminiFiles.sha256, digest));
   return null;
 }
 
-async function stagedFileUri(input: { bytes: Uint8Array; mime: string; sha256: string; name: string }): Promise<string> {
+async function stagedFileUri(input: { bytes: Uint8Array; mime: string; sha256: string; name: string }): Promise<StagedHandle> {
   const pending = stagingInFlight.get(input.sha256);
   if (pending) return pending;
   const work = stagedFileUriOnce(input);
@@ -544,10 +549,15 @@ async function stagedFileUri(input: { bytes: Uint8Array; mime: string; sha256: s
   }
 }
 
-async function stagedFileUriOnce(input: { bytes: Uint8Array; mime: string; sha256: string; name: string }): Promise<string> {
-  const live = await lookupActiveFileUri(input.sha256);
-  if (live) return live;
+async function stagedFileUriOnce(input: { bytes: Uint8Array; mime: string; sha256: string; name: string }): Promise<StagedHandle> {
   const database = db();
+  const live = await lookupActiveFileUri(input.sha256);
+  if (live) {
+    const attached = stagedAttachMime(input.mime, live.mime);
+    if (!attached.drop) return { uri: live.uri, mime: attached.mime };
+    await dropGeminiFile(live.uri).catch(() => undefined);
+    await database.delete(geminiFiles).where(eq(geminiFiles.sha256, input.sha256));
+  }
   const ctx = modelContext();
   const gate = controller();
   const admit = { lane: 'files', requestClass: ctx.requestClass, ownerId: ctx.ownerId, signal: ctx.signal };
@@ -559,7 +569,7 @@ async function stagedFileUriOnce(input: { bytes: Uint8Array; mime: string; sha25
       const uploaded = await admitted(admit, async () => {
         const started = Date.now();
         const blob = new Blob([Buffer.from(input.bytes)], { type: input.mime });
-        const file = await ai().files.upload({ file: blob, config: { mimeType: input.mime, displayName: input.name.slice(0, 120) } });
+        const file = await ai().files.upload({ file: blob, config: { mimeType: input.mime, displayName: stagedUploadName(input.name, input.mime) } });
         gate.onSuccess('files', Date.now() - started);
         return file;
       });
@@ -580,21 +590,36 @@ async function stagedFileUriOnce(input: { bytes: Uint8Array; mime: string; sha25
         throw new GeminiError('transport', `Gemini could not process ${input.name} (${file.state ?? 'unknown state'}).`);
       }
       const uri = file.uri;
+      const attached = stagedAttachMime(input.mime, file.mimeType || input.mime);
+      if (attached.drop) {
+        await dropGeminiFile(uri).catch(() => undefined);
+        untracked = null;
+        throw new GeminiError('transport', `Gemini stored ${input.name} as ${file.mimeType}, which does not match ${input.mime}.`);
+      }
       const expiresAt = new Date(Date.now() + FILE_TTL_MS).toISOString();
       const soon = new Date(Date.now() + 10 * 60_000).toISOString();
       // Another process may have staged the same sha meanwhile and already
       // attached its URI to prompts. Keep a live row; only replace one about to expire.
       const [kept] = await database
         .insert(geminiFiles)
-        .values({ sha256: input.sha256, uri, mime: input.mime, size: input.bytes.byteLength, expiresAt })
-        .onConflictDoUpdate({ target: geminiFiles.sha256, set: { uri, expiresAt }, setWhere: lte(geminiFiles.expiresAt, soon) })
+        .values({ sha256: input.sha256, uri, mime: attached.mime, size: input.bytes.byteLength, expiresAt })
+        .onConflictDoUpdate({ target: geminiFiles.sha256, set: { uri, mime: attached.mime, expiresAt }, setWhere: lte(geminiFiles.expiresAt, soon) })
         .returning({ uri: geminiFiles.uri });
       const winner = kept?.uri ?? (await database.select({ uri: geminiFiles.uri }).from(geminiFiles).where(eq(geminiFiles.sha256, input.sha256)).limit(1))[0]?.uri;
       if (!winner) throw new GeminiError('transport', `Could not record the staged copy of ${input.name}.`);
-      if (winner !== uri) await dropGeminiFile(uri).catch(() => undefined);
+      if (winner !== uri) {
+        await dropGeminiFile(uri).catch(() => undefined);
+        untracked = null;
+        const again = await lookupActiveFileUri(input.sha256);
+        if (!again) throw new GeminiError('transport', `Could not record the staged copy of ${input.name}.`);
+        const keptMime = stagedAttachMime(input.mime, again.mime);
+        if (keptMime.drop) throw new GeminiError('transport', `${input.name} is staged as ${again.mime}, which does not match ${input.mime}.`);
+        await rememberGeminiUse(input.sha256);
+        return { uri: again.uri, mime: keptMime.mime };
+      }
       untracked = null;
       await rememberGeminiUse(input.sha256);
-      return winner;
+      return { uri, mime: attached.mime };
     } catch (error) {
       if (untracked) await dropGeminiFile(untracked).catch(() => undefined);
       let failure = classify(error);

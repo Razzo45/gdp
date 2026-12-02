@@ -6,6 +6,7 @@ import { db } from '@/db/client';
 import { aiOutputFiles, catalogFileCache, submissions, type AiOutputFile, type Submission } from '@/db/schema';
 import type { DbOrTx } from '@/db/types';
 import { fileSetFingerprint, sha256 } from '@/domain/fingerprint';
+import { stagedAttachMime } from '@/domain/geminiFileCache';
 import { canReuseStagedUri, catalogIdentityMatch } from '@/domain/jobs';
 import { canChangeAiOutputs, type Actor } from '@/lib/auth/permissions';
 import { downloadCatalogFile, probeCatalogFile } from '@/lib/catalog/client';
@@ -93,10 +94,11 @@ async function prepareOneCatalogOnce(file: CatalogFile, role: string, catalogSub
   const cached = (await db().select().from(catalogFileCache).where(eq(catalogFileCache.fileId, file.id)).limit(1))[0];
   const probe = await probeCatalogFile(file.downloadUrl);
   if (cached && (!probe || catalogIdentityMatch(cached, probe))) {
-    const uri = await lookupActiveFileUri(cached.sha256);
-    const facts = uri && canReuseStagedUri(cached.mime, file.name) ? await storedFileFacts(cached.sha256) : null;
-    if (uri && facts) {
-      return preparedFromUri({ id: file.id, name: file.name, mime: cached.mime, sha256: cached.sha256, size: cached.size, uri, role, facts });
+    const live = await lookupActiveFileUri(cached.sha256);
+    const mime = live ? reusableStagedMime(cached.mime, file.name, live.mime) : null;
+    const facts = mime ? await storedFileFacts(cached.sha256) : null;
+    if (live && mime && facts) {
+      return preparedFromUri({ id: file.id, name: file.name, mime, sha256: cached.sha256, size: cached.size, uri: live.uri, role, facts });
     }
   }
   let downloaded = await downloadCatalogFile(file.downloadUrl, MAX_FILE_BYTES);
@@ -146,11 +148,12 @@ export async function prepareAiOutputs(database: DbOrTx, submissionId: string, r
   const rows = await listAiOutputs(database, submissionId);
   const files: PreparedFile[] = [];
   for (const row of rows) {
-    const uri = await lookupActiveFileUri(row.sha256);
-    const facts = uri && canReuseStagedUri(row.mime, row.name) ? await storedFileFacts(row.sha256) : null;
-    if (uri && facts) {
+    const live = await lookupActiveFileUri(row.sha256);
+    const mime = live ? reusableStagedMime(row.mime, row.name, live.mime) : null;
+    const facts = mime ? await storedFileFacts(row.sha256) : null;
+    if (live && mime && facts) {
       await rememberGeminiUse(row.sha256, submissionId);
-      files.push(preparedFromUri({ id: row.id, name: row.name, mime: row.mime, sha256: row.sha256, size: row.size, uri, role, facts }));
+      files.push(preparedFromUri({ id: row.id, name: row.name, mime, sha256: row.sha256, size: row.size, uri: live.uri, role, facts }));
       continue;
     }
     const bytes = await getObject(row.storagePath);
@@ -160,6 +163,13 @@ export async function prepareAiOutputs(database: DbOrTx, submissionId: string, r
     files.push(prepared);
   }
   return { files, fingerprint: fileSetFingerprint(files) };
+}
+
+/** Mime to put on a reused Files API part, or null when the handle must be uploaded again. */
+function reusableStagedMime(storedMime: string, name: string, remoteMime: string): string | null {
+  const attached = stagedAttachMime(storedMime, remoteMime);
+  if (attached.drop || !canReuseStagedUri(attached.mime, name)) return null;
+  return attached.mime;
 }
 
 function urlExpired(url: string): boolean {
