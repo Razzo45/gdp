@@ -183,7 +183,7 @@ async function ingestRunOnce(
     }
     try {
       const file = await downloadDeliverable(item.path);
-      downloaded.set(name, { name: item.name, mime: normaliseMime(item.name, file.mime), bytes: file.bytes });
+      downloaded.set(name, { name: item.name, mime: normaliseMime(item.name, file.mime, file.bytes), bytes: file.bytes });
     } catch (error) {
       failed.push(name);
       const message = error instanceof Error ? error.message : String(error);

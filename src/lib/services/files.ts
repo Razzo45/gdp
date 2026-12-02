@@ -107,7 +107,7 @@ async function prepareOneCatalogOnce(file: CatalogFile, role: string, catalogSub
     downloaded = await downloadCatalogFile(file.downloadUrl, MAX_FILE_BYTES);
   }
   if (!downloaded.ok) throw new ServiceError(downloaded.status === 413 ? 422 : 502, `${file.name}: ${downloaded.error}`);
-  const mime = normaliseMime(file.name, downloaded.mime || file.mime);
+  const mime = normaliseMime(file.name, downloaded.mime || file.mime, downloaded.bytes);
   const digest = sha256(downloaded.bytes);
   await rememberCatalogIdentity(file, downloaded.bytes.byteLength, probe?.etag ?? null, digest, mime);
   return prepareFile({ id: file.id, name: file.name, mime, bytes: downloaded.bytes }, role);
@@ -120,7 +120,7 @@ export async function catalogSourceFiles(submission: Submission, kind: 'golden' 
     if (!file.downloadUrl) throw new ServiceError(502, `The Catalog gave no download address for ${file.name}.`);
     const downloaded = await downloadCatalogFile(file.downloadUrl, MAX_FILE_BYTES);
     if (!downloaded.ok) throw new ServiceError(502, `${file.name}: ${downloaded.error}`);
-    const mime = normaliseMime(file.name, downloaded.mime || file.mime);
+    const mime = normaliseMime(file.name, downloaded.mime || file.mime, downloaded.bytes);
     const digest = sha256(downloaded.bytes);
     await rememberCatalogIdentity(file, downloaded.bytes.byteLength, null, digest, mime);
     files.push({ id: file.id, name: file.name, mime, bytes: downloaded.bytes });
@@ -205,7 +205,7 @@ export async function addAiOutput(actor: Actor, submissionId: string, upload: { 
 
   const { database } = await assertAiOutputMutable(actor, submissionId);
   const digest = sha256(upload.bytes);
-  const mime = normaliseMime(name, upload.mime);
+  const mime = normaliseMime(name, upload.mime, upload.bytes);
   const path = `ai-outputs/${submissionId}/${crypto.randomUUID()}-${name}`;
   await putObject(path, upload.bytes, mime);
   return insertAiOutput(database, actor, submissionId, { name, mime, size: upload.bytes.byteLength, sha256: digest, storagePath: path });
@@ -253,7 +253,7 @@ export async function writeCookOutputs(
     if (!name || seen.has(name)) continue;
     if (upload.bytes.byteLength === 0) throw invalid('The file is empty.');
     if (upload.bytes.byteLength > MAX_AI_OUTPUT_BYTES) throw invalid(`Files above ${Math.round(MAX_AI_OUTPUT_BYTES / 1_048_576)} MB cannot be graded.`);
-    const mime = normaliseMime(name, upload.mime);
+    const mime = normaliseMime(name, upload.mime, upload.bytes);
     const path = `ai-outputs/${submissionId}/${crypto.randomUUID()}-${name}`;
     await putObject(path, upload.bytes, mime);
     await insertAiOutput(database, actor, submissionId, { name, mime, size: upload.bytes.byteLength, sha256: sha256(upload.bytes), storagePath: path });

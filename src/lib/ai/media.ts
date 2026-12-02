@@ -116,7 +116,22 @@ const EXT_MIME: Record<string, string> = {
 const ZIP_MIME = /^(application\/(zip|x-zip-compressed|x-zip)|multipart\/x-zip)$/;
 const FONT_MIME = /^(font\/|application\/(font-woff2?|vnd\.ms-fontobject|x-font-))/;
 
-/** Trust the bytes when a JPEG/PNG/PDF is wearing an Office name. */
+function fourcc(bytes: Uint8Array, offset: number): string {
+  if (bytes.byteLength < offset + 4) return '';
+  return String.fromCharCode(bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!, bytes[offset + 3]!);
+}
+
+/** ISO BMFF. HEIC and M4A share the ftyp box with MP4, so the brand picks the type. */
+function isoMime(bytes: Uint8Array): string | null {
+  if (fourcc(bytes, 4) !== 'ftyp') return null;
+  const brand = fourcc(bytes, 8).toLowerCase();
+  if (brand === 'qt  ') return 'video/quicktime';
+  if (/^(heic|heix|hevc|hevx|mif1|msf1)$/.test(brand)) return 'image/heic';
+  if (/^(m4a |m4b |m4p )$/.test(brand)) return 'audio/mp4';
+  return 'video/mp4';
+}
+
+/** Trust the bytes when the filename or declared type disagrees with the container. */
 export function sniffMime(bytes: Uint8Array): string | null {
   if (bytes.byteLength < 3) return null;
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
@@ -136,7 +151,7 @@ export function sniffMime(bytes: Uint8Array): string | null {
   ) {
     return 'image/webp';
   }
-  return null;
+  return isoMime(bytes);
 }
 
 export function normaliseMime(name: string, mime: string, bytes?: Uint8Array): string {

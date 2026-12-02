@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import { SEND_TEXT_CHARS, tightenSendParts } from '@/lib/ai/gemini';
 import { officeEmbeddedImages } from '@/lib/ai/office';
-import { prepareFile } from '@/lib/ai/media';
+import { normaliseMime, prepareFile, sniffMime } from '@/lib/ai/media';
 
 vi.mock('@/lib/ai/gemini', async (importOriginal) => {
   const real = await importOriginal<typeof import('@/lib/ai/gemini')>();
@@ -155,5 +155,22 @@ describe('prepareFile edge cases', () => {
     expect(images).toHaveLength(1);
     expect(images[0]?.name).toBe('photo.png');
     expect(images[0]?.mime).toBe('image/png');
+  });
+});
+
+describe('sniffMime', () => {
+  it('reads an ftyp isom file as video even when the name says png', () => {
+    const bytes = new Uint8Array(16);
+    new DataView(bytes.buffer).setUint32(0, 16);
+    bytes.set([0x66, 0x74, 0x79, 0x70], 4);
+    bytes.set([0x69, 0x73, 0x6f, 0x6d], 8);
+    expect(sniffMime(bytes)).toBe('video/mp4');
+    expect(normaliseMime('maya.png', 'image/png', bytes)).toBe('video/mp4');
+  });
+
+  it('keeps a real png signature as a png', () => {
+    const bytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    expect(sniffMime(bytes)).toBe('image/png');
+    expect(normaliseMime('clip.mp4', 'video/mp4', bytes)).toBe('image/png');
   });
 });
