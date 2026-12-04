@@ -1,10 +1,12 @@
 import type { ModelTag } from '@/domain/modelTag';
 
-/** Only this operator sees Cook and may call Autocook from GDP. */
-export const AUTOCOOK_OPERATOR_EMAIL = 'george@wirestock.io';
+/** Operators who see Cook and may call Autocook from GDP. */
+export const AUTOCOOK_OPERATOR_EMAILS = ['george@wirestock.io', 'ani.karamanukyan@wirestock.io'] as const;
+
+const AUTOCOOK_OPERATORS = new Set<string>(AUTOCOOK_OPERATOR_EMAILS);
 
 export function canAutocookEmail(email: string | null | undefined): boolean {
-  return (email ?? '').trim().toLowerCase() === AUTOCOOK_OPERATOR_EMAIL;
+  return AUTOCOOK_OPERATORS.has((email ?? '').trim().toLowerCase());
 }
 
 /** Autocook brain for the task model tag. Gemini 3.8 cooks on Argon. */

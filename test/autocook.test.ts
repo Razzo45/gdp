@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  AUTOCOOK_OPERATOR_EMAIL,
+  AUTOCOOK_OPERATOR_EMAILS,
   applyCookActivity,
   brainFromModelTag,
   canAutocookEmail,
@@ -145,15 +145,17 @@ describe('applyCookActivity', () => {
 });
 
 describe('canAutocookEmail', () => {
-  it('allows only george@wirestock.io', () => {
+  it('allows the cook operators and no one else', () => {
     expect(canAutocookEmail('george@wirestock.io')).toBe(true);
     expect(canAutocookEmail('George@Wirestock.io')).toBe(true);
+    expect(canAutocookEmail('ani.karamanukyan@wirestock.io')).toBe(true);
+    expect(canAutocookEmail('Ani.Karamanukyan@Wirestock.io')).toBe(true);
     expect(canAutocookEmail('other@wirestock.io')).toBe(false);
     expect(canAutocookEmail(null)).toBe(false);
   });
 
-  it('names the operator email constant', () => {
-    expect(AUTOCOOK_OPERATOR_EMAIL).toBe('george@wirestock.io');
+  it('names both cook operators', () => {
+    expect([...AUTOCOOK_OPERATOR_EMAILS]).toEqual(['george@wirestock.io', 'ani.karamanukyan@wirestock.io']);
   });
 });
 
