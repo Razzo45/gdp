@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import { SEND_TEXT_CHARS, tightenSendParts } from '@/lib/ai/gemini';
 import { officeEmbeddedImages } from '@/lib/ai/office';
-import { normaliseMime, prepareFile, sniffMime } from '@/lib/ai/media';
+import { MAX_ARCHIVE_TEXT_CHARS, normaliseMime, prepareFile, sniffMime } from '@/lib/ai/media';
 
 vi.mock('@/lib/ai/gemini', async (importOriginal) => {
   const real = await importOriginal<typeof import('@/lib/ai/gemini')>();
@@ -140,6 +140,42 @@ describe('prepareFile edge cases', () => {
     expect(text).not.toMatch(/further file\(s\) in the archive were not attached/);
     expect(text).not.toMatch(/index\.html[\s\S]{0,200}NOT ATTACHED/);
     expect(text).not.toMatch(/dishes\.js[\s\S]{0,200}NOT ATTACHED/);
+  });
+
+  it('caps source text from a fat site zip so the grade prompt stays under the model token limit', async () => {
+    const zip = new JSZip();
+    zip.file('index.html', '<!DOCTYPE html><html><body data-site="fat"></body></html>');
+    zip.file('styles.css', 'body{margin:0}');
+    // Three large scripts would previously dump ~900k chars into every grade call.
+    zip.file('js/app.bundle.js', `window.__fat=${JSON.stringify('x'.repeat(120_000))};`);
+    zip.file('js/charts.bundle.js', `window.__charts=${JSON.stringify('y'.repeat(120_000))};`);
+    zip.file('js/extra.bundle.js', `window.__extra=${JSON.stringify('z'.repeat(120_000))};`);
+    zip.file('node_modules/lodash/lodash.min.js', `/*! lodash ${'a'.repeat(50_000)} */`);
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    const prepared = await prepareFile({ id: 'z', name: 'index.zip', mime: 'application/zip', bytes }, 'CONSIDERED OUTPUT');
+    const text = prepared.parts.filter((part): part is string => typeof part === 'string').join('\n');
+    expect(prepared.delivery).toBe('archive');
+    expect(text).toContain('data-site="fat"');
+    expect(text).toContain('body{margin:0}');
+    expect(text).toMatch(/node_modules\/lodash\/lodash\.min\.js: NOT ATTACHED/);
+    expect(text).toMatch(/source text in this grade prompt is capped/i);
+    expect(text).toMatch(/archive source-text budget exhausted|Source truncated at/);
+    // Joined prompt strings stay well under Gemini's ~1M-token input ceiling.
+    expect(text.length).toBeLessThan(MAX_ARCHIVE_TEXT_CHARS * 2);
+  });
+
+  it('still keeps a CSS marker when the stylesheet is under the archive member cap', async () => {
+    const marker = '.keep-me-visible{color:blue}';
+    const css = `${'div{padding:0}'.repeat(1_500)}\n${marker}`;
+    expect(css.length).toBeGreaterThan(12_000);
+    expect(css.length).toBeLessThan(40_000);
+    const zip = new JSZip();
+    zip.file('index.html', '<!DOCTYPE html><html><link rel="stylesheet" href="app.css"></html>');
+    zip.file('app.css', css);
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    const prepared = await prepareFile({ id: 'z', name: 'site.zip', mime: 'application/zip', bytes }, 'CONSIDERED OUTPUT');
+    const text = tightenSendParts(prepared.parts).filter((part): part is string => typeof part === 'string').join('\n');
+    expect(text).toContain(marker);
   });
 
   it('pulls embedded photographs out of a PPTX when there is no page render', async () => {

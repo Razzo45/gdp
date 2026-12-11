@@ -97,6 +97,15 @@ export const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_TEXT_CHARS = 40_000;
 /** Soft cap on total unpacked archive payload. No per-entry count limit — site zips often put HTML/JS after dozens of assets alphabetically. */
 const MAX_ARCHIVE_BYTES = 300 * 1024 * 1024;
+/**
+ * Soft cap on UTF-8 source chars dumped into one grade prompt from a site zip.
+ * Full HTML/CSS/JS used to be split past the 12k send clip with no total budget;
+ * a fat web zip then blew past Gemini's ~1M input-token limit (~2.4M tokens seen).
+ * Screenshots and FILE FACTS still attach; oversized source is truncated or skipped.
+ */
+export const MAX_ARCHIVE_TEXT_CHARS = 280_000;
+/** Per archive member. Standalone HTML/CSS outside a zip still uses the split-full path. */
+export const MAX_ARCHIVE_MEMBER_TEXT_CHARS = MAX_TEXT_CHARS;
 
 const NATIVE_MIME = /^(image\/(png|jpe?g|webp|heic|heif|gif)|video\/|audio\/|application\/pdf|text\/)/;
 const EXT_MIME: Record<string, string> = {
@@ -163,12 +172,19 @@ export function normaliseMime(name: string, mime: string, bytes?: Uint8Array): s
   return EXT_MIME[ext] || 'application/octet-stream';
 }
 
-export async function prepareFile(file: SourceFile, role: string, depth = 0, siblings: { name: string; bytes: Uint8Array }[] = [], opts?: { stage?: boolean }): Promise<PreparedFile> {
+export async function prepareFile(
+  file: SourceFile,
+  role: string,
+  depth = 0,
+  siblings: { name: string; bytes: Uint8Array }[] = [],
+  opts?: { stage?: boolean; textLimit?: number },
+): Promise<PreparedFile> {
   const digest = sha256(file.bytes);
   const mime = normaliseMime(file.name, file.mime, file.bytes);
   const label = `${role}: ${file.name} (id ${file.id})`;
   const base = { id: file.id, name: file.name, sha256: digest, bytes: file.bytes.byteLength };
   const stage = opts?.stage;
+  const textLimit = opts?.textLimit;
 
   if (file.bytes.byteLength === 0) {
     return { ...base, delivery: 'unsupported', parts: [`${label}\nNOT ATTACHED: the file is empty.`] };
@@ -197,12 +213,18 @@ export async function prepareFile(file: SourceFile, role: string, depth = 0, sib
 
   if (NATIVE_MIME.test(mime) || /^(application\/(javascript|x-javascript|json))$/.test(mime)) {
     if (mime.startsWith('text/') || /javascript|\/json$/.test(mime)) {
-      const text = Buffer.from(file.bytes).toString('utf8');
+      const raw = Buffer.from(file.bytes).toString('utf8');
+      const limited = typeof textLimit === 'number' && textLimit >= 0 ? Math.min(textLimit, raw.length) : raw.length;
+      const text = limited < raw.length ? raw.slice(0, limited) : raw;
+      const clipped = limited < raw.length;
       const html = mime === 'text/html' || /\.html?$/i.test(file.name);
       // tightenSendParts clips every string to 12k. A URI/inline HTML part is
       // not prompt text — Gemini then reports "truncated HTML" / "styles.css
       // was not attached" while other seats quote the same files. Split the
-      // source across 12k text parts so the whole file is in the prompt.
+      // source across 12k text parts so the kept source is in the prompt.
+      const clipNote = clipped
+        ? `Source truncated at ${limited} of ${raw.length} chars for the grade prompt. Prefer screenshots and FILE FACTS for visual claims. Do not invent that this file was not attached.`
+        : `Source follows in full (${raw.length} chars), split across parts so the 12k send clip cannot cut it. Do not say this file was truncated or not attached.`;
       if (html) {
         const shots = await htmlScreenshots(file, digest, siblings).catch(() => []);
         const shotParts = await Promise.all(
@@ -233,20 +255,17 @@ export async function prepareFile(file: SourceFile, role: string, depth = 0, sib
           ...base,
           delivery: 'native',
           parts: [
-            `${label}\n${facts}\nHTML source follows in full (${text.length} chars), split across parts so the 12k send clip cannot cut it. Do not say this HTML was truncated or not attached.\n${renderNote}`,
+            `${label}\n${facts}\nHTML ${clipNote}\n${renderNote}`,
             ...sourceFileParts(file.name, text),
             ...shotParts,
           ],
         };
       }
-      if (text.length > SEND_TEXT_CHARS) {
+      if (text.length > SEND_TEXT_CHARS || clipped) {
         return {
           ...base,
           delivery: 'native',
-          parts: [
-            `${label}\n${facts}\n${file.name} source follows in full (${text.length} chars), split across parts so the 12k send clip cannot cut it. Do not say this file was truncated or not attached.`,
-            ...sourceFileParts(file.name, text),
-          ],
+          parts: [`${label}\n${facts}\n${file.name} ${clipNote}`, ...sourceFileParts(file.name, text)],
         };
       }
       return { ...base, delivery: 'native', parts: [`${label}\n${facts}\n--- file text (${text.length} chars) ---\n${text}\n--- end ---`] };
@@ -502,6 +521,48 @@ async function convertWithLibreOffice(bytes: Uint8Array, kind: OfficePreviewKind
 
 /* ─────────────────────────────────────────────── Archives ── */
 
+function archiveMemberKind(name: string): 'html' | 'css' | 'script' | 'json' | 'text' | 'image' | 'font' | 'skip' | 'other' {
+  const base = name.split('/').pop() ?? name;
+  if (/(^|\/)(node_modules|bower_components|\.git)(\/|$)/i.test(name)) return 'skip';
+  if (/\.(map|lock)$/i.test(base) || /(^|\/)(package-lock|yarn\.lock|pnpm-lock|composer\.lock)(\.|$)/i.test(base)) return 'skip';
+  if (/\.min\.(js|css|mjs|cjs)$/i.test(base)) return 'skip';
+  if (/\.html?$/i.test(base)) return 'html';
+  if (/\.css$/i.test(base)) return 'css';
+  if (/\.(js|mjs|cjs|jsx|ts|tsx)$/i.test(base)) return 'script';
+  if (/\.json$/i.test(base)) return 'json';
+  if (/\.(txt|md|csv|tsv|srt)$/i.test(base)) return 'text';
+  if (/\.(png|jpe?g|webp|gif|heic|heif|svg)$/i.test(base)) return 'image';
+  if (/\.(woff2?|ttf|otf|eot)$/i.test(base)) return 'font';
+  return 'other';
+}
+
+function archiveAttachOrder(kind: ReturnType<typeof archiveMemberKind>): number {
+  switch (kind) {
+    case 'html':
+      return 0;
+    case 'css':
+      return 1;
+    case 'script':
+      return 2;
+    case 'json':
+      return 3;
+    case 'text':
+      return 4;
+    case 'image':
+      return 5;
+    case 'font':
+      return 6;
+    case 'other':
+      return 7;
+    case 'skip':
+      return 8;
+  }
+}
+
+function isArchiveTextKind(kind: ReturnType<typeof archiveMemberKind>): boolean {
+  return kind === 'html' || kind === 'css' || kind === 'script' || kind === 'json' || kind === 'text';
+}
+
 async function prepareArchive(file: SourceFile, role: string, label: string, base: Omit<PreparedFile, 'parts' | 'delivery'>): Promise<PreparedFile> {
   let zip: JSZip;
   try {
@@ -511,24 +572,59 @@ async function prepareArchive(file: SourceFile, role: string, label: string, bas
   }
   const entries = Object.values(zip.files)
     .filter((e) => !e.dir && !/(^|\/)(__MACOSX|\.DS_Store|Thumbs\.db)/.test(e.name) && !e.name.split('/').pop()?.startsWith('.'))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  const listing = entries.map((e) => `  - ${e.name}`).join('\n');
-  const parts: (string | MediaPart)[] = [`${label}\n${describeFileFacts({ name: file.name, mime: file.mime, size: file.bytes.byteLength })}\nARCHIVE with ${entries.length} file(s):\n${listing || '  (empty)'}`];
+    .sort((a, b) => {
+      const order = archiveAttachOrder(archiveMemberKind(a.name)) - archiveAttachOrder(archiveMemberKind(b.name));
+      return order !== 0 ? order : a.name.localeCompare(b.name);
+    });
+  const listing = Object.values(zip.files)
+    .filter((e) => !e.dir && !/(^|\/)(__MACOSX|\.DS_Store|Thumbs\.db)/.test(e.name) && !e.name.split('/').pop()?.startsWith('.'))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((e) => `  - ${e.name}`)
+    .join('\n');
+  const parts: (string | MediaPart)[] = [
+    `${label}\n${describeFileFacts({ name: file.name, mime: file.mime, size: file.bytes.byteLength })}\nARCHIVE with ${entries.length} file(s):\n${listing || '  (empty)'}\nSource text in this grade prompt is capped at ${MAX_ARCHIVE_TEXT_CHARS} chars so the request fits the model. Screenshots and FILE FACTS still attach.`,
+  ];
   let budget = MAX_ARCHIVE_BYTES;
-  const loaded: { name: string; bytes: Uint8Array }[] = [];
+  let textBudget = MAX_ARCHIVE_TEXT_CHARS;
+  const loaded: { name: string; bytes: Uint8Array; kind: ReturnType<typeof archiveMemberKind> }[] = [];
   for (const entry of entries) {
+    const kind = archiveMemberKind(entry.name);
+    if (kind === 'skip') {
+      parts.push(`${entry.name}: NOT ATTACHED, node_modules / minified / lockfile / map skipped to keep the grade prompt under the model token limit.`);
+      continue;
+    }
     const bytes = new Uint8Array(await entry.async('uint8array'));
     if (bytes.byteLength > budget) {
       parts.push(`${entry.name}: NOT ATTACHED, archive byte budget exhausted.`);
       continue;
     }
     budget -= bytes.byteLength;
-    loaded.push({ name: entry.name, bytes });
+    loaded.push({ name: entry.name, bytes, kind });
   }
   const stage = archiveMembersStayStaged(file.bytes.byteLength);
   for (const entry of loaded) {
-    const siblings = /\.html?$/i.test(entry.name) ? loaded.filter((row) => row !== entry) : [];
-    const inner = await prepareFile({ id: `${file.id}/${entry.name}`, name: entry.name, mime: '', bytes: entry.bytes }, `${role} (inside ${file.name})`, 1, siblings, { stage });
+    if (isArchiveTextKind(entry.kind) && textBudget <= 0 && entry.kind !== 'html') {
+      parts.push(
+        `${entry.name}: NOT ATTACHED, archive source-text budget exhausted (${MAX_ARCHIVE_TEXT_CHARS} chars). Prefer screenshots and FILE FACTS; do not invent that the archive lacked this path.`,
+      );
+      continue;
+    }
+    const siblings = entry.kind === 'html' ? loaded.filter((row) => row !== entry) : [];
+    const memberLimit = isArchiveTextKind(entry.kind)
+      ? Math.min(MAX_ARCHIVE_MEMBER_TEXT_CHARS, Math.max(0, textBudget))
+      : undefined;
+    const inner = await prepareFile(
+      { id: `${file.id}/${entry.name}`, name: entry.name, mime: '', bytes: entry.bytes },
+      `${role} (inside ${file.name})`,
+      1,
+      siblings,
+      { stage, textLimit: memberLimit },
+    );
+    if (isArchiveTextKind(entry.kind)) {
+      const decoded = Buffer.from(entry.bytes).toString('utf8').length;
+      const charged = Math.min(decoded, memberLimit ?? decoded);
+      textBudget = Math.max(0, textBudget - charged);
+    }
     parts.push(...inner.parts);
   }
   return { ...base, delivery: 'archive', parts };
