@@ -9,7 +9,7 @@ import { analyzeDiscrimination, isSoftSeat } from '@/domain/discrimination';
 import { correctTag, countFamilies, familyLabels, familyOfStatement, familyOfTag, familyQuotas, guessTag, honorSeatedTag, isRubricTag, quotaCaption, quotaSpread, reseatImportedTag, reseatOverQuotaFamilies, RUBRIC_TAGS, seatedFamily, seatIndexById, seatLabel, seatsInDisplayOrder, tagStyleForGenerate, tagStyleOf, withSeatLabels, type Family } from '@/domain/rubric';
 import { catalogLooksInboundReady, submittedCatalogStatusIds } from '@/domain/catalogListState';
 import { asLegacyVerdict, assignmentSeat, factoryStatementsFromLegacy, inferLegacyPipeline, latestLegacyRun, legacyStabilityHostId, mapLegacyRoles, mapLegacySeatIds, mapLegacyStage, parseLegacyRubricRows, remapVerdicts, stabilityGroupsFromAutorate } from '@/domain/legacyImport';
-import { afterRubricSave, beginRubricSave, leftoverDirty, quietRubricConflict } from '@/domain/rubricSave';
+import { afterRubricSave, beginRubricSave, leftoverDirty, mergeRubricSaveDrafts, quietRubricConflict, rubricSaveSnapshotEqual } from '@/domain/rubricSave';
 import { workStateOf } from '@/domain/workState';
 import { normalisedWeights, scoreSeats } from '@/domain/weights';
 
@@ -652,6 +652,55 @@ describe('rubric save queue', () => {
     expect([...leftoverDirty(new Set(['a', 'b', 'c']), ['b'])].sort()).toEqual(['a', 'c']);
     expect(quietRubricConflict('autosave')).toBe(true);
     expect(quietRubricConflict('action')).toBe(false);
+  });
+
+  it('keeps local statement text that moved on while the autosave PUT was in flight', () => {
+    const sent = {
+      id: 'seat-1',
+      statement: 'The site is delivered as one html file with an assets folder.',
+      notes: '',
+      scope: 'output',
+      inputFileIds: [] as string[],
+      outputFile: 'auto' as string | null,
+      tag: 'Format/File',
+      family: 'format',
+      claimKey: null as string | null,
+    };
+    const local = { ...sent, statement: `${sent.statement} trying to add something` };
+    const server = { ...sent, notes: '' };
+    const { drafts, caughtUpIds } = mergeRubricSaveDrafts(
+      [local],
+      new Map([[server.id, server]]),
+      [sent.id],
+      new Map([[sent.id, sent]]),
+    );
+    expect(drafts[0]?.statement).toBe(local.statement);
+    expect(caughtUpIds).toEqual([]);
+    expect([...leftoverDirty(new Set([sent.id]), caughtUpIds)]).toEqual([sent.id]);
+  });
+
+  it('applies the server echo only when the local draft still matches what was sent', () => {
+    const sent = {
+      id: 'seat-1',
+      statement: 'The title names the client.',
+      notes: '',
+      scope: 'output',
+      inputFileIds: [] as string[],
+      outputFile: null as string | null,
+      tag: 'Content - Exact',
+      family: 'content',
+      claimKey: null as string | null,
+    };
+    const server = { ...sent, outputFile: 'auto' };
+    expect(rubricSaveSnapshotEqual(sent, sent)).toBe(true);
+    const { drafts, caughtUpIds } = mergeRubricSaveDrafts(
+      [sent],
+      new Map([[server.id, server]]),
+      [sent.id],
+      new Map([[sent.id, sent]]),
+    );
+    expect(caughtUpIds).toEqual([sent.id]);
+    expect(drafts[0]?.outputFile).toBe('auto');
   });
 });
 
