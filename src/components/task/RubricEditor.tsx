@@ -7,10 +7,11 @@ import { EVIDENCE_MIN_CHARS } from '@/domain/gates';
 import type { LintResult } from '@/domain/lint';
 import { lintStatement } from '@/domain/lint';
 import { discriminationOf, isSoftSeat, seatedStrengthOf } from '@/domain/discrimination';
-import { ACCEPTANCE, acceptanceSelected, AUTO_OUTPUT, applyInferredScope, inferFileScope, TASK_BODY, taskBodySelected } from '@/domain/fileScope';
+import { ACCEPTANCE, acceptanceSelected, AUTO_OUTPUT, applyInferredScope, TASK_BODY, taskBodySelected } from '@/domain/fileScope';
 import { jobProgressView } from '@/domain/freshness';
 import { MAX_ROUGH_CHARS, aliasTag, familyLabels, familyOfTag, familyWord, honorSeatedTag, isRubricTag, quotaCaption, quotaSpread, seatedFamily, seatLabel, seatsInDisplayOrder, tagStyleOf, tagsForStyle, withSeatLabels, type Family, type RubricTag, type TagStyle } from '@/domain/rubric';
 import { afterRubricSave, beginRubricSave, leftoverDirty, quietRubricConflict, type RubricSaveSource } from '@/domain/rubricSave';
+import { applyClaimEdit, claimEditDraftPatch } from '@/domain/seatClaimEdit';
 import { PasteRubricModal } from './PasteRubricModal';
 import { formatWeight, normalisedWeights, scoreSeats } from '@/domain/weights';
 import { Choice } from '../Choice';
@@ -67,6 +68,7 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [bankFocus, setBankFocus] = useState<BankFocus | null>(null);
   const [swapPick, setSwapPick] = useState<{ rowId: string; candidates: BankCandidate[] } | null>(null);
+  const [scopeReviewIds, setScopeReviewIds] = useState<Set<string>>(() => new Set());
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveRef = useRef<(source?: RubricSaveSource) => Promise<number>>(async () => 0);
   const revisionRef = useRef(revision);
@@ -275,10 +277,35 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
     if (proposal.kind === 'swap' && proposal.claimKey) {
       await run('keep', `/api/submissions/${view.submission.id}/rubric/replacement`, { action: 'keep', statementId: proposal.statementId, claimKey: proposal.claimKey, revision }, 'Replacement kept. Golden autorate is stale.');
     } else {
-      update(proposal.statementId, { statement: proposal.text });
-      notify('Statement saved. Review this seat\'s file scope if the claim moved.');
+      const current = draftsRef.current.find((row) => row.id === proposal.statementId);
+      if (!current) {
+        setProposal(null);
+        return;
+      }
+      const files = catalogFiles(view);
+      const edited = applyClaimEdit(current, proposal.text, files.inputs, files.goldens);
+      update(proposal.statementId, claimEditDraftPatch(edited));
+      if (edited.scopeReinferred) {
+        markScopeNeedsReview(proposal.statementId);
+        notify('Statement saved. Applicability note cleared and file scope re-inferred — review the chips.');
+      } else {
+        notify('Statement saved.');
+      }
     }
     setProposal(null);
+  }
+
+  function markScopeNeedsReview(id: string) {
+    setScopeReviewIds((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+  }
+
+  function markScopeReviewed(id: string) {
+    setScopeReviewIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
   }
 
   const counts = useMemo(() => {
@@ -321,7 +348,7 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
       <section className="card scroll-mt-4 space-y-3" id="golden">
         <h2 className="font-semibold">Rubric Review</h2>
         <p className="text-sm text-muted">Read-only rubric the Reviewer Team is scoring against the AI output.</p>
-        <StatementGroups groups={groups} drafts={drafts} headings={headings} style={style} view={view} editable={false} golden={golden} editing={null} proposal={null} busy={null} notify={notify} refresh={refresh} onEdit={() => undefined} onUpdate={() => undefined} onRewrite={() => undefined} onSwap={() => undefined} onReassess={() => undefined} onKeep={() => undefined} onDiscard={() => undefined} onDelete={() => undefined} onApplySwap={() => undefined} swapPick={null} softIds={softIds} strengths={strengths} weightById={weightById} />
+        <StatementGroups groups={groups} drafts={drafts} headings={headings} style={style} view={view} editable={false} golden={golden} editing={null} proposal={null} busy={null} notify={notify} refresh={refresh} onEdit={() => undefined} onUpdate={() => undefined} onRewrite={() => undefined} onSwap={() => undefined} onReassess={() => undefined} onKeep={() => undefined} onDiscard={() => undefined} onDelete={() => undefined} onApplySwap={() => undefined} swapPick={null} softIds={softIds} strengths={strengths} weightById={weightById} scopeReviewIds={new Set()} onScopeNeedsReview={() => undefined} onScopeReviewed={() => undefined} />
       </section>
     );
   }
@@ -522,6 +549,9 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
         softIds={softIds}
         strengths={strengths}
         weightById={weightById}
+        scopeReviewIds={scopeReviewIds}
+        onScopeNeedsReview={markScopeNeedsReview}
+        onScopeReviewed={markScopeReviewed}
       />
 
       {(bank.length > 0 || drafts.length > 0) && (
@@ -653,6 +683,9 @@ function StatementGroups(props: {
   softIds: Set<string>;
   strengths: Record<string, number>;
   weightById: Map<string, number>;
+  scopeReviewIds: Set<string>;
+  onScopeNeedsReview: (id: string) => void;
+  onScopeReviewed: (id: string) => void;
 }) {
   let next = 0;
   const pad = String(props.drafts.length).length;
@@ -685,7 +718,7 @@ function StatementGroups(props: {
   );
 }
 
-function SeatRow({ n, pad, d, style, view, editable, golden, editing, proposal, busy, notify, refresh, softIds, weightById, onEdit, onUpdate, onRewrite, onSwap, onReassess, onKeep, onDiscard, onDelete, onApplySwap, swapPick }: { n: number; pad: number; d: Draft } & Omit<Parameters<typeof StatementGroups>[0], 'groups' | 'drafts' | 'headings'>) {
+function SeatRow({ n, pad, d, style, view, editable, golden, editing, proposal, busy, notify, refresh, softIds, weightById, scopeReviewIds, onScopeNeedsReview, onScopeReviewed, onEdit, onUpdate, onRewrite, onSwap, onReassess, onKeep, onDiscard, onDelete, onApplySwap, swapPick }: { n: number; pad: number; d: Draft } & Omit<Parameters<typeof StatementGroups>[0], 'groups' | 'drafts' | 'headings'>) {
   const lint = lintOf(d, view.rubric);
   const verdict = golden?.verdicts[d.id];
   const source = golden?.sources[d.id];
@@ -694,6 +727,7 @@ function SeatRow({ n, pad, d, style, view, editable, golden, editing, proposal, 
   const open = editing === d.id;
   const mine = proposal?.statementId === d.id;
   const weight = weightById.get(d.id);
+  const scopeNeedsReview = scopeReviewIds.has(d.id);
   const [note, setNote] = useState(golden?.evidence[d.id] ?? '');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
@@ -744,9 +778,9 @@ function SeatRow({ n, pad, d, style, view, editable, golden, editing, proposal, 
                 onChange={(e) => {
                   const statement = e.target.value;
                   const files = catalogFiles(view);
-                  const patch: Partial<Draft> = { statement, tag: honorSeatedTag(statement, d.tag) };
-                  if (!d.outputFile) Object.assign(patch, inferFileScope(statement, files.inputs, files.goldens));
-                  onUpdate(d.id, patch);
+                  const edited = applyClaimEdit(d, statement, files.inputs, files.goldens);
+                  onUpdate(d.id, { ...claimEditDraftPatch(edited), tag: honorSeatedTag(statement, d.tag) });
+                  if (edited.scopeReinferred) onScopeNeedsReview(d.id);
                 }}
               />
             ) : (
@@ -755,8 +789,18 @@ function SeatRow({ n, pad, d, style, view, editable, golden, editing, proposal, 
                 {softIds.has(d.id) && <span className="badge badge-warn ml-2 align-middle">Soft</span>}
               </p>
             )}
-            {open && editable && <SeatScopeLine d={d} view={view} onUpdate={onUpdate} />}
-            {d.notes && <p className="text-xs text-muted">Only if {d.notes}</p>}
+            {open && editable && (
+              <SeatScopeLine
+                d={d}
+                view={view}
+                needsReview={scopeNeedsReview}
+                onUpdate={(id, patch) => {
+                  onScopeReviewed(id);
+                  onUpdate(id, patch);
+                }}
+              />
+            )}
+            <SeatNotesLine d={d} editable={editable} open={open} onUpdate={onUpdate} />
             {editable ? (
               <label className="block">
                 <span className="text-xs font-medium text-muted">Evidence</span>
@@ -919,7 +963,63 @@ function scopeFromInputs(d: Draft, inputFileIds: string[]): Partial<Draft> {
   };
 }
 
-function SeatScopeLine({ d, view, onUpdate }: { d: Draft; view: PanelProps['view']; onUpdate: (id: string, patch: Partial<Draft>) => void }) {
+function SeatNotesLine({
+  d,
+  editable,
+  open,
+  onUpdate,
+}: {
+  d: Draft;
+  editable: boolean;
+  open: boolean;
+  onUpdate: (id: string, patch: Partial<Draft>) => void;
+}) {
+  if (open && editable) {
+    return (
+      <label className="block">
+        <span className="flex items-center justify-between gap-2 text-xs font-medium text-muted">
+          <span>Only if / applicable when</span>
+          {d.notes ? (
+            <button className="text-[11px] font-normal underline" type="button" onClick={() => onUpdate(d.id, { notes: '' })}>
+              Clear
+            </button>
+          ) : null}
+        </span>
+        <textarea
+          className="input mt-1 min-h-[2.5rem]"
+          rows={2}
+          aria-label="Only if / applicable when"
+          placeholder="Optional condition for this seat"
+          value={d.notes}
+          onChange={(e) => onUpdate(d.id, { notes: e.target.value })}
+        />
+      </label>
+    );
+  }
+  if (!d.notes) return null;
+  return (
+    <div className="flex flex-wrap items-start gap-2">
+      <p className="text-xs text-muted">Only if {d.notes}</p>
+      {editable ? (
+        <button className="shrink-0 text-[11px] text-muted underline" type="button" onClick={() => onUpdate(d.id, { notes: '' })}>
+          Clear note
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function SeatScopeLine({
+  d,
+  view,
+  needsReview,
+  onUpdate,
+}: {
+  d: Draft;
+  view: PanelProps['view'];
+  needsReview?: boolean;
+  onUpdate: (id: string, patch: Partial<Draft>) => void;
+}) {
   const files = catalogFiles(view);
   const live = applyLiveScope(d, files);
   const toggle = (id: string, on: boolean) => {
@@ -927,35 +1027,42 @@ function SeatScopeLine({ d, view, onUpdate }: { d: Draft; view: PanelProps['view
     onUpdate(d.id, scopeFromInputs(d, inputFileIds));
   };
   return (
-    <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted">
-      <label className="flex items-center gap-1">
-        <input
-          type="checkbox"
-          checked={live.scope === 'inputs' && taskBodySelected(live.inputFileIds)}
-          onChange={(e) => toggle(TASK_BODY, e.target.checked)}
-        />
-        Task body
-      </label>
-      {(view.brief.hasAcceptanceCriteria || acceptanceSelected(live.inputFileIds)) && (
+    <div className="space-y-1">
+      {needsReview ? (
+        <p className="text-[11px] font-medium text-warn" data-scope-review="1">
+          File scope was re-inferred for the new claim — review these chips before grading.
+        </p>
+      ) : null}
+      <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted">
         <label className="flex items-center gap-1">
           <input
             type="checkbox"
-            checked={live.scope === 'inputs' && acceptanceSelected(live.inputFileIds)}
-            onChange={(e) => toggle(ACCEPTANCE, e.target.checked)}
+            checked={live.scope === 'inputs' && taskBodySelected(live.inputFileIds)}
+            onChange={(e) => toggle(TASK_BODY, e.target.checked)}
           />
-          Acceptance criteria
+          Task body
         </label>
-      )}
-      {files.inputs.map((file) => (
-        <label key={file.id} className="flex items-center gap-1">
-          <input
-            type="checkbox"
-            checked={live.scope === 'inputs' && live.inputFileIds.includes(file.id)}
-            onChange={(e) => toggle(file.id, e.target.checked)}
-          />
-          {file.name}
-        </label>
-      ))}
+        {(view.brief.hasAcceptanceCriteria || acceptanceSelected(live.inputFileIds)) && (
+          <label className="flex items-center gap-1">
+            <input
+              type="checkbox"
+              checked={live.scope === 'inputs' && acceptanceSelected(live.inputFileIds)}
+              onChange={(e) => toggle(ACCEPTANCE, e.target.checked)}
+            />
+            Acceptance criteria
+          </label>
+        )}
+        {files.inputs.map((file) => (
+          <label key={file.id} className="flex items-center gap-1">
+            <input
+              type="checkbox"
+              checked={live.scope === 'inputs' && live.inputFileIds.includes(file.id)}
+              onChange={(e) => toggle(file.id, e.target.checked)}
+            />
+            {file.name}
+          </label>
+        ))}
+      </div>
     </div>
   );
 }
