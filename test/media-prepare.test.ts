@@ -2,7 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import { SEND_TEXT_CHARS, tightenSendParts } from '@/lib/ai/gemini';
 import { officeEmbeddedImages } from '@/lib/ai/office';
-import { MAX_ARCHIVE_TEXT_CHARS, normaliseMime, prepareFile, sniffMime } from '@/lib/ai/media';
+import {
+  MAX_ARCHIVE_TEXT_CHARS,
+  MAX_STANDALONE_TEXT_CHARS,
+  elideDataUris,
+  normaliseMime,
+  prepareFile,
+  sniffMime,
+} from '@/lib/ai/media';
 
 vi.mock('@/lib/ai/gemini', async (importOriginal) => {
   const real = await importOriginal<typeof import('@/lib/ai/gemini')>();
@@ -176,6 +183,74 @@ describe('prepareFile edge cases', () => {
     const prepared = await prepareFile({ id: 'z', name: 'site.zip', mime: 'application/zip', bytes }, 'CONSIDERED OUTPUT');
     const text = tightenSendParts(prepared.parts).filter((part): part is string => typeof part === 'string').join('\n');
     expect(text).toContain(marker);
+  });
+
+  it('elides base64 data:audio payloads from HTML source text', () => {
+    const payload = Buffer.from('fake-mp3-bytes-for-elide-test').toString('base64');
+    const html = `<!DOCTYPE html><html><body><audio src="data:audio/mpeg;base64,${payload}"></audio></body></html>`;
+    const result = elideDataUris(html);
+    expect(result.elidedCount).toBe(1);
+    expect(result.text).toMatch(/data:audio\/mpeg;base64,<elided \d+ chars/);
+    expect(result.text).not.toContain(payload);
+    expect(result.embeds).toHaveLength(1);
+    expect(result.embeds[0]?.mime).toBe('audio/mpeg');
+    expect(Buffer.from(result.embeds[0]!.bytes).toString('utf8')).toBe('fake-mp3-bytes-for-elide-test');
+  });
+
+  it('does not dump a 3.68MB HTML golden with embedded base64 audio into the grade prompt', async () => {
+    // Reproduces 764cc302: self-contained color-page HTML with many data:audio URIs
+    // (~3.6MB base64) that previously tokenized to ~2.45M and blew Gemini's 1M cap.
+    const voices = ['Red', 'Orange', 'Yellow', 'Green', 'Blue', 'Purple', 'Pink', 'Brown'];
+    // Nine large payloads ≈ the live golden (~3.63M base64 chars of embedded audio).
+    // Distinct prefixes so Files-API staging hashes do not collapse to one URI.
+    const audioTags = [
+      ...voices.map((name, i) => {
+        const payload = Buffer.from(`voice-${name}-${'x'.repeat(270_000)}`).toString('base64');
+        return `<audio id="${name}" src="data:audio/mpeg;base64,${payload}"></audio>`;
+      }),
+      `<audio id="loop" src="data:audio/mp4;base64,${Buffer.from(`loop-${'y'.repeat(230_000)}`).toString('base64')}"></audio>`,
+    ];
+    const marker = 'data-friends="eight"';
+    const body = `<!DOCTYPE html><html><body ${marker}>${audioTags.join('\n')}<script>const FRIENDS=${JSON.stringify(voices)};</script></body></html>`;
+    expect(body.length).toBeGreaterThan(3_000_000);
+    const bytes = new TextEncoder().encode(body);
+    const prepared = await prepareFile({ id: 'h', name: 'K02_color-blocks_v4.html', mime: 'text/html', bytes }, 'CONSIDERED OUTPUT');
+    const tight = tightenSendParts(prepared.parts);
+    const text = tight.filter((part): part is string => typeof part === 'string').join('\n');
+    const media = tight.filter((part) => typeof part !== 'string');
+    expect(prepared.delivery).toBe('native');
+    expect(text).toContain(marker);
+    expect(text).toMatch(/Elided \d+ data: URI payload/i);
+    expect(text).toMatch(/data:audio\/mpeg;base64,<elided/);
+    expect(text).not.toContain(Buffer.from('voice-Red-').toString('base64').slice(0, 24));
+    expect(text.length).toBeLessThan(MAX_STANDALONE_TEXT_CHARS * 2);
+    expect(text.length).toBeLessThan(200_000);
+    const audioParts = media.filter((part) => typeof part !== 'string' && 'mime' in part && String(part.mime).startsWith('audio/'));
+    expect(audioParts.length).toBeGreaterThanOrEqual(8);
+  });
+
+  it('caps a standalone HTML without data URIs at the standalone text budget', async () => {
+    const marker = 'END-OF-HUGE-STANDALONE-HTML';
+    const body = `<!DOCTYPE html><html><body>${'<p>block</p>'.repeat(40_000)}<span>${marker}</span></body></html>`;
+    expect(body.length).toBeGreaterThan(MAX_STANDALONE_TEXT_CHARS);
+    const prepared = await prepareFile({ id: 'h', name: 'huge.html', mime: 'text/html', bytes: new TextEncoder().encode(body) }, 'CONSIDERED OUTPUT');
+    const text = tightenSendParts(prepared.parts).filter((part): part is string => typeof part === 'string').join('\n');
+    expect(text).toMatch(/Source truncated at/);
+    expect(text).not.toContain(marker);
+    expect(text.length).toBeLessThan(MAX_STANDALONE_TEXT_CHARS * 2);
+  });
+
+  it('elides data: URIs from CSS inside a site zip as well', async () => {
+    const payload = Buffer.from('tiny-font-bytes').toString('base64');
+    const css = `@font-face{font-family:X;src:url(data:font/woff2;base64,${payload})}`;
+    const zip = new JSZip();
+    zip.file('index.html', '<!DOCTYPE html><html><link rel="stylesheet" href="fonts.css"></html>');
+    zip.file('fonts.css', css);
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    const prepared = await prepareFile({ id: 'z', name: 'site.zip', mime: 'application/zip', bytes }, 'CONSIDERED OUTPUT');
+    const text = prepared.parts.filter((part): part is string => typeof part === 'string').join('\n');
+    expect(text).toMatch(/data:font\/woff2;base64,<elided/);
+    expect(text).not.toContain(payload);
   });
 
   it('pulls embedded photographs out of a PPTX when there is no page render', async () => {

@@ -104,8 +104,15 @@ const MAX_ARCHIVE_BYTES = 300 * 1024 * 1024;
  * Screenshots and FILE FACTS still attach; oversized source is truncated or skipped.
  */
 export const MAX_ARCHIVE_TEXT_CHARS = 280_000;
-/** Per archive member. Standalone HTML/CSS outside a zip still uses the split-full path. */
+/** Per archive member. */
 export const MAX_ARCHIVE_MEMBER_TEXT_CHARS = MAX_TEXT_CHARS;
+/**
+ * Standalone text/HTML/CSS/JS (not inside a zip) previously had no budget and
+ * could dump multi-MB base64 data-URIs into every grade call (~2.45M tokens).
+ * Same order of magnitude as the archive total: one file must not alone exceed
+ * the model input ceiling after elision.
+ */
+export const MAX_STANDALONE_TEXT_CHARS = MAX_ARCHIVE_TEXT_CHARS;
 
 const NATIVE_MIME = /^(image\/(png|jpe?g|webp|heic|heif|gif)|video\/|audio\/|application\/pdf|text\/)/;
 const EXT_MIME: Record<string, string> = {
@@ -214,17 +221,31 @@ export async function prepareFile(
   if (NATIVE_MIME.test(mime) || /^(application\/(javascript|x-javascript|json))$/.test(mime)) {
     if (mime.startsWith('text/') || /javascript|\/json$/.test(mime)) {
       const raw = Buffer.from(file.bytes).toString('utf8');
-      const limited = typeof textLimit === 'number' && textLimit >= 0 ? Math.min(textLimit, raw.length) : raw.length;
-      const text = limited < raw.length ? raw.slice(0, limited) : raw;
-      const clipped = limited < raw.length;
       const html = mime === 'text/html' || /\.html?$/i.test(file.name);
+      const css = mime === 'text/css' || /\.css$/i.test(file.name);
+      // Embedded data: URIs (esp. base64 audio in a self-contained HTML) used to
+      // be split into the grade prompt verbatim and blow past Gemini's ~1M input
+      // limit (~2.45M tokens on a ~3.7MB color-page golden). Elide payloads in
+      // HTML/CSS for every preparer caller (golden, stability, reassess, archive
+      // members); stage audio/image bytes as real MediaParts instead.
+      const elided = html || css ? elideDataUris(raw) : { text: raw, embeds: [] as EmbeddedDataUri[], elidedCount: 0 };
+      const source = elided.text;
+      const budget = typeof textLimit === 'number' && textLimit >= 0 ? textLimit : MAX_STANDALONE_TEXT_CHARS;
+      const limited = Math.min(budget, source.length);
+      const text = limited < source.length ? source.slice(0, limited) : source;
+      const clipped = limited < source.length;
       // tightenSendParts clips every string to 12k. A URI/inline HTML part is
       // not prompt text — Gemini then reports "truncated HTML" / "styles.css
       // was not attached" while other seats quote the same files. Split the
       // source across 12k text parts so the kept source is in the prompt.
+      const elideNote =
+        elided.elidedCount > 0
+          ? ` Elided ${elided.elidedCount} data: URI payload(s) from source text so base64 cannot blow the model token limit; audio/image payloads are attached as separate media parts when possible.`
+          : '';
       const clipNote = clipped
-        ? `Source truncated at ${limited} of ${raw.length} chars for the grade prompt. Prefer screenshots and FILE FACTS for visual claims. Do not invent that this file was not attached.`
-        : `Source follows in full (${raw.length} chars), split across parts so the 12k send clip cannot cut it. Do not say this file was truncated or not attached.`;
+        ? `Source truncated at ${limited} of ${source.length} chars for the grade prompt (original file ${raw.length} chars). Prefer screenshots and FILE FACTS for visual claims. Do not invent that this file was not attached.${elideNote}`
+        : `Source follows (${source.length} chars${elided.elidedCount ? ` after eliding ${elided.elidedCount} data: URI payload(s)` : ''} from ${raw.length} char file), split across parts so the 12k send clip cannot cut it. Do not say this file was truncated or not attached.${elideNote}`;
+      const embedParts = await embeddedDataUriParts(elided.embeds, file.name, label, stage);
       if (html) {
         const shots = await htmlScreenshots(file, digest, siblings).catch(() => []);
         const shotParts = await Promise.all(
@@ -257,15 +278,16 @@ export async function prepareFile(
           parts: [
             `${label}\n${facts}\nHTML ${clipNote}\n${renderNote}`,
             ...sourceFileParts(file.name, text),
+            ...embedParts,
             ...shotParts,
           ],
         };
       }
-      if (text.length > SEND_TEXT_CHARS || clipped) {
+      if (text.length > SEND_TEXT_CHARS || clipped || embedParts.length > 0) {
         return {
           ...base,
           delivery: 'native',
-          parts: [`${label}\n${facts}\n${file.name} ${clipNote}`, ...sourceFileParts(file.name, text)],
+          parts: [`${label}\n${facts}\n${file.name} ${clipNote}`, ...sourceFileParts(file.name, text), ...embedParts],
         };
       }
       return { ...base, delivery: 'native', parts: [`${label}\n${facts}\n--- file text (${text.length} chars) ---\n${text}\n--- end ---`] };
@@ -634,6 +656,86 @@ async function prepareArchive(file: SourceFile, role: string, label: string, bas
 
 const mb = (n: number) => Math.round(n / 1_048_576);
 const clip = (text: string, limit = MAX_TEXT_CHARS) => (text.length > limit ? `${text.slice(0, limit)}\n…(truncated at ${limit} chars)` : text);
+
+export interface EmbeddedDataUri {
+  mime: string;
+  bytes: Uint8Array;
+  /** 1-based index among elided data: URIs in the source. */
+  index: number;
+  b64Chars: number;
+}
+
+/** Stop at quote / paren / whitespace so one greedy match cannot swallow every embed in the file. */
+const DATA_URI_RE = /data:((?:[a-z0-9!#$&\-^_.]+)\/(?:[a-z0-9!#$&\-^_.]+))?(?:;charset=[^;,]*)?(;base64)?,([A-Za-z0-9+/=]+)/gi;
+
+/**
+ * Strip base64 (and plain) data: URI payloads from HTML/CSS source text.
+ * Keeps a short placeholder so the model still sees that embedding existed.
+ * Decodable audio/image payloads are returned for separate MediaPart attach.
+ */
+export function elideDataUris(source: string): { text: string; embeds: EmbeddedDataUri[]; elidedCount: number } {
+  const embeds: EmbeddedDataUri[] = [];
+  let elidedCount = 0;
+  const text = source.replace(DATA_URI_RE, (_full, mimeRaw: string | undefined, base64Flag: string | undefined, payload: string) => {
+    elidedCount += 1;
+    const mime = (mimeRaw || 'application/octet-stream').toLowerCase();
+    const compact = payload;
+    const b64Chars = compact.length;
+    const isBase64 = Boolean(base64Flag) || (compact.length > 32 && /^[A-Za-z0-9+/]+=*$/.test(compact.slice(0, Math.min(64, compact.length))));
+    let bytes = new Uint8Array();
+    if (isBase64 && compact.length > 0) {
+      try {
+        bytes = Uint8Array.from(Buffer.from(compact, 'base64'));
+      } catch {
+        bytes = new Uint8Array();
+      }
+    }
+    const index = elidedCount;
+    if (bytes.byteLength > 0 && (/^(audio|image)\//.test(mime) || mime === 'application/ogg')) {
+      embeds.push({ mime, bytes, index, b64Chars });
+    }
+    return `data:${mime};base64,<elided ${b64Chars || payload.length} chars (~${bytes.byteLength || Math.floor(((b64Chars || payload.length) * 3) / 4)} bytes) embed #${index}>`;
+  });
+  return { text, embeds, elidedCount };
+}
+
+async function embeddedDataUriParts(
+  embeds: EmbeddedDataUri[],
+  parentName: string,
+  label: string,
+  stage: boolean | undefined,
+): Promise<(string | MediaPart)[]> {
+  const parts: (string | MediaPart)[] = [];
+  const base = parentName.replace(/\.[a-z0-9]+$/i, '') || parentName;
+  const extFor = (mime: string) => {
+    if (mime === 'audio/mpeg' || mime === 'audio/mp3') return 'mp3';
+    if (mime === 'audio/wav' || mime === 'audio/x-wav' || mime === 'audio/wave') return 'wav';
+    if (mime === 'audio/mp4' || mime === 'audio/m4a' || mime === 'audio/aac') return 'm4a';
+    if (mime === 'audio/ogg' || mime === 'application/ogg') return 'ogg';
+    if (mime === 'image/png') return 'png';
+    if (mime === 'image/jpeg' || mime === 'image/jpg') return 'jpg';
+    if (mime === 'image/webp') return 'webp';
+    if (mime === 'image/gif') return 'gif';
+    return 'bin';
+  };
+  for (const embed of embeds) {
+    if (!/^(audio|image)\//.test(embed.mime) && embed.mime !== 'application/ogg') continue;
+    const mime = embed.mime === 'application/ogg' ? 'audio/ogg' : embed.mime;
+    const name = `${base}-embed-${embed.index}.${extFor(mime)}`;
+    const embedLabel = `${label} — embedded ${mime} #${embed.index} (${embed.bytes.byteLength} bytes; elided from source text)`;
+    parts.push(
+      await mediaPart({
+        bytes: embed.bytes,
+        mime,
+        sha256: sha256(embed.bytes),
+        name,
+        label: embedLabel,
+        stage: stage ?? /^(audio|video)\//.test(mime),
+      }),
+    );
+  }
+  return parts;
+}
 
 /** One prompt string per slice, each ≤ SEND_TEXT_CHARS, so tightenSendParts cannot drop the tail. */
 function sourceFileParts(name: string, text: string): string[] {
