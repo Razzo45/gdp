@@ -10,7 +10,7 @@ import { discriminationOf, isSoftSeat, seatedStrengthOf } from '@/domain/discrim
 import { ACCEPTANCE, acceptanceSelected, AUTO_OUTPUT, applyInferredScope, TASK_BODY, taskBodySelected } from '@/domain/fileScope';
 import { jobProgressView } from '@/domain/freshness';
 import { MAX_ROUGH_CHARS, aliasTag, familyLabels, familyOfTag, familyWord, honorSeatedTag, isRubricTag, quotaCaption, quotaSpread, seatedFamily, seatLabel, seatsInDisplayOrder, tagStyleOf, tagsForStyle, withSeatLabels, type Family, type RubricTag, type TagStyle } from '@/domain/rubric';
-import { afterRubricSave, beginRubricSave, leftoverDirty, quietRubricConflict, type RubricSaveSource } from '@/domain/rubricSave';
+import { afterRubricSave, beginRubricSave, leftoverDirty, mergeRubricSaveDrafts, quietRubricConflict, type RubricSaveSource } from '@/domain/rubricSave';
 import { applyClaimEdit, claimEditDraftPatch } from '@/domain/seatClaimEdit';
 import { PasteRubricModal } from './PasteRubricModal';
 import { formatWeight, normalisedWeights, scoreSeats } from '@/domain/weights';
@@ -110,6 +110,7 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
       const upserts = draftsNow.filter((d) => dirtyNow.has(d.id)).map(({ isNew: _isNew, ...rest }) => rest);
       const deletes = [...deletedNow];
       const savedIds = [...upserts.map((row) => row.id), ...deletes];
+      const sentById = new Map(upserts.map((row) => [row.id, row]));
       try {
         const result = await api<{ revision: number; statements: RubricStatement[]; warnings: { statementId: string; reasons: string[] }[] }>(`/api/submissions/${view.submission.id}/rubric`, {
           method: 'PUT',
@@ -117,10 +118,15 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
         });
         revisionRef.current = result.revision;
         setRevision(result.revision);
-        const byId = new Map(result.statements.map((s) => [s.id, s]));
-        dirtyRef.current = leftoverDirty(dirtyRef.current, savedIds);
+        const serverById = new Map(result.statements.map((s) => [s.id, toDraft(s)]));
         deletedRef.current = leftoverDirty(deletedRef.current, deletes);
-        setDrafts((current) => current.filter((d) => byId.has(d.id) || dirtyRef.current.has(d.id)).map((d) => (savedIds.includes(d.id) && byId.has(d.id) ? toDraft(byId.get(d.id)!) : d)));
+        setDrafts((current) => {
+          const kept = current.filter((d) => serverById.has(d.id) || dirtyRef.current.has(d.id));
+          const { drafts, caughtUpIds } = mergeRubricSaveDrafts(kept, serverById, savedIds, sentById);
+          dirtyRef.current = leftoverDirty(dirtyRef.current, caughtUpIds);
+          draftsRef.current = drafts;
+          return drafts;
+        });
         setDirty(dirtyRef.current);
         setDeleted(deletedRef.current);
         setSaving('saved');
@@ -131,12 +137,17 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
           revisionRef.current = nextRevision;
           setRevision(nextRevision);
           const server = error.detail['statements'] as RubricStatement[];
-          setDrafts((current) => {
-            const local = new Map(current.map((d) => [d.id, d]));
-            return server.map((row) => (dirtyRef.current.has(row.id) && !savedIds.includes(row.id) ? local.get(row.id) ?? toDraft(row) : toDraft(row)));
-          });
-          dirtyRef.current = leftoverDirty(dirtyRef.current, savedIds);
+          const serverById = new Map(server.map((s) => [s.id, toDraft(s)]));
           deletedRef.current = leftoverDirty(deletedRef.current, deletes);
+          setDrafts((current) => {
+            // Prefer local rows for order/content, then merge: only echo server for seats that
+            // still match the PUT body. Mid-flight typing and other dirty seats stay local.
+            const ordered = server.map((row) => current.find((d) => d.id === row.id) ?? toDraft(row));
+            const { drafts, caughtUpIds } = mergeRubricSaveDrafts(ordered, serverById, savedIds, sentById);
+            dirtyRef.current = leftoverDirty(dirtyRef.current, caughtUpIds);
+            draftsRef.current = drafts;
+            return drafts;
+          });
           setDirty(dirtyRef.current);
           setDeleted(deletedRef.current);
           if (quietRubricConflict(source)) {
