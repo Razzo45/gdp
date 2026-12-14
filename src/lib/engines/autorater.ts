@@ -135,9 +135,15 @@ Rules:
   you inspect the full deliverable and X is absent. If you cannot review the full
   timeline, answer No. One instance of X is No.
 - If a statement requires a measurement (dimension, ratio, count, duration,
-  contrast, codec, colour space, loudness), state the measured value in the
-  evidence. Yes only when FILE FACTS or a visible on-screen readout give that
-  value. Do not infer H.264, Rec.709, peak levels or duration by eye.
+  contrast, codec, colour space, loudness, font size in pt), state the measured
+  value in the evidence. Yes only when FILE FACTS or a visible on-screen readout
+  give that value. Do not infer H.264, Rec.709, peak levels or duration by eye.
+- Font size in points (pt): Yes only when FILE FACTS list a text/font size that
+  covers the claimed element (lines such as "Font sizes used on slides (pt)",
+  "Font size samples", "Text sizes used (pt)", or "Text size samples"). If FILE
+  FACTS lack the size for the claimed element, answer No with evidence exactly:
+  font size not present in FILE FACTS. Never invent, guess, or eye-estimate a pt
+  value from stills, a PDF render, or a brand style-guide prescription.
 - Container / metadata 16:9 is not proof the picture fills the frame. Letterboxing,
   pillarboxing, clipping and safe-area claims are judged from the picture, not
   the file header.
@@ -169,6 +175,7 @@ Rules:
   whole file. Do not say a listed CONSIDERED OUTPUT was truncated or not attached
   unless a NOT ATTACHED line names that file.
 - FILE FACTS are authoritative for file size, slide/page counts, packaged aspect, fonts,
+  font / text sizes in pt (Font sizes used… / Text sizes used… / size samples),
   embedded-media presence, embedded-picture stretch or squash (Pictures lines), duration, codec, channel layout, loudness, peak/RMS
   level, left-right channel level difference, clipping, silence gaps, stereo
   correlation, DC offset and bit depth. They do not decide picture-level
@@ -176,7 +183,8 @@ Rules:
   picture, believe FILE FACTS Pictures — stills may crop instead of stretch. Use the FILE FACTS file-size line
   for any MB/KB size claim; do not infer size from page count or how "lightweight"
   the document looks. Use the FILE FACTS loudness / channel-level / clipping /
-  silence / stereo lines for those claims; do not guess them by ear.
+  silence / stereo lines for those claims; do not guess them by ear. Use FILE
+  FACTS font/text size lines for any pt claim; never invent a pt value.
 - Embedded images attached after NO FULL-PAGE RENDER may support photograph/asset
   claims. Format, slide/page count and packaged size still come from FILE FACTS.
   For slide-level layout, spacing or typography you cannot see, the statement

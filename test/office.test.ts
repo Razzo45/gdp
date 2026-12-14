@@ -2,11 +2,11 @@ import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import { officeBytesForRender, officeManifest, officePreviewKind, officeTextDigest, rewriteOfficeXml } from '@/lib/ai/office';
 
-const slide = (title: string, body: string, extra = '') => `<?xml version="1.0"?>
+const slide = (title: string, body: string, extra = '', titleSz = '', bodySz = '') => `<?xml version="1.0"?>
 <p:sld xmlns:p="p" xmlns:a="a"${extra}>
   <p:cSld><p:spTree>
-    <p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:rPr><a:latin typeface="Inter"/></a:rPr><a:t>${title}</a:t></a:r></a:p></p:txBody></p:sp>
-    <p:sp><p:txBody><a:p><a:r><a:t>${body}</a:t></a:r></a:p></p:txBody></p:sp>
+    <p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:rPr${titleSz ? ` sz="${titleSz}"` : ''}><a:latin typeface="Inter"/></a:rPr><a:t>${title}</a:t></a:r></a:p></p:txBody></p:sp>
+    <p:sp><p:txBody><a:p><a:r>${bodySz ? `<a:rPr sz="${bodySz}"/>` : ''}<a:t>${body}</a:t></a:r></a:p></p:txBody></p:sp>
   </p:spTree></p:cSld>
 </p:sld>`;
 
@@ -47,6 +47,21 @@ describe('office manifest', () => {
     expect(manifest).toContain('Fonts used on slides: Inter');
     expect(manifest).toMatch(/1\. Q3 R&D Review\n\s+2\. Pipeline\n\s+3\. Appendix/);
     expect(manifest).not.toContain('Pictures (');
+  });
+
+  it('reports authoritative a:sz run sizes in pt for PPTX typography seats', async () => {
+    const zip = new JSZip();
+    zip.file('ppt/presentation.xml', '<p:presentation xmlns:p="p"><p:sldSz cx="12192000" cy="6858000"/></p:presentation>');
+    zip.file('ppt/slides/slide1.xml', slide('Make every signal count.', 'Leadership proposal', '', '3600', '1400'));
+    zip.file('ppt/slides/slide2.xml', slide('Notes', 'Footnote line', '', '2400', '1100'));
+    zip.file('ppt/theme/theme1.xml', '<a:theme xmlns:a="a"><a:latin typeface="Manrope"/></a:theme>');
+    const manifest = await officeManifest(await zip.generateAsync({ type: 'uint8array' }), 'pptx');
+    expect(manifest).toContain('Font sizes used on slides (pt): 11, 14, 24, 36');
+    expect(manifest).toContain('Font size samples (a:sz, authoritative for pt claims):');
+    expect(manifest).toContain('Slide 1: 36 pt "Make every signal count."');
+    expect(manifest).toContain('Slide 1: 14 pt "Leadership proposal"');
+    expect(manifest).toContain('Slide 2: 24 pt "Notes"');
+    expect(manifest).toContain('Slide 2: 11 pt "Footnote line"');
   });
 
   it('digests text with notes and decodes entities', async () => {

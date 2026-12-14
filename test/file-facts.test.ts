@@ -16,6 +16,37 @@ trailer<< /Root 1 0 R >>
 %%EOF
 `);
 
+/** Minimal PDF with Helvetica text at 24 pt — readable by pdf.js and BaseFont scan. */
+function buildHelveticaTextPdf(): Uint8Array {
+  const objects: string[] = [];
+  objects.push('1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n');
+  objects.push('2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n');
+  objects.push(
+    '3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>endobj\n',
+  );
+  const stream = 'BT /F1 24 Tf 100 700 Td (Hello) Tj ET\n';
+  objects.push(`4 0 obj<< /Length ${stream.length} >>stream\n${stream}endstream\nendobj\n`);
+  objects.push('5 0 obj<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>endobj\n');
+
+  let body = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const object of objects) {
+    offsets.push(Buffer.byteLength(body, 'latin1'));
+    body += object;
+  }
+  const xrefStart = Buffer.byteLength(body, 'latin1');
+  let xref = `xref\n0 ${objects.length + 1}\n`;
+  xref += '0000000000 65535 f \n';
+  for (let i = 1; i <= objects.length; i += 1) {
+    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  body += xref;
+  body += `trailer<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+  return new TextEncoder().encode(body);
+}
+
+const HELVETICA_TEXT_PDF = buildHelveticaTextPdf();
+
 describe('describeFileFacts', () => {
   it('always reports the measured file size in MB and exact bytes', () => {
     const facts = describeFileFacts({ name: 'guide.pdf', mime: 'application/pdf', size: 27_670_908 });
@@ -29,6 +60,30 @@ describe('describeFileFacts', () => {
     expect(facts).toContain('Encrypted: no');
     expect(facts).toContain('Page size: 3.00 x 3.00 pt, aspect 1:1');
     expect(facts).toContain(`(${ONE_PAGE_PDF.byteLength} bytes)`);
+  });
+
+  it('lists embedded BaseFont names from the PDF dictionary', () => {
+    const facts = describeFileFacts({
+      name: 'typed.pdf',
+      mime: 'application/pdf',
+      size: HELVETICA_TEXT_PDF.byteLength,
+      bytes: HELVETICA_TEXT_PDF,
+    });
+    expect(facts).toContain('Embedded fonts: Helvetica');
+  });
+
+  it('adds pdf.js text sizes in pt on the async FILE FACTS path', async () => {
+    const facts = await describeFileFactsAsync({
+      name: 'typed.pdf',
+      mime: 'application/pdf',
+      size: HELVETICA_TEXT_PDF.byteLength,
+      bytes: HELVETICA_TEXT_PDF,
+    });
+    expect(facts).toContain('Embedded fonts: Helvetica');
+    expect(facts).toMatch(/Text sizes used \(pt\):.*24/);
+    expect(facts).toContain('Text size samples (pdf.js, authoritative for pt claims):');
+    expect(facts).toMatch(/Page 1: 24 pt "Hello"/);
+    expect(factsFullyMeasured(facts)).toBe(true);
   });
 
   it('reads PNG pixel dimensions, bit depth and colour type from the header', () => {

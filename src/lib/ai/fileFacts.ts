@@ -2,12 +2,14 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 /**
  * Deterministic FILE FACTS for whatever deliverable we have.
  * Size is always measured from the stored bytes. Images, PDFs and
  * Office packages add header facts. Video/audio add ffprobe plus ffmpeg
- * level / loudness stats when present.
+ * level / loudness stats when present. PDFs also get embedded-font names
+ * (sync) and text sizes in pt via pdf.js (async path).
  */
 
 export interface FileFactInput {
@@ -35,17 +37,28 @@ export function describeFileFacts(input: FileFactInput): string {
 }
 
 const AV_UNMEASURED = 'Stream facts: NOT MEASURED (ffprobe returned nothing). Resolution, frame rate, codec and duration are unknown, not absent.';
+const PDF_TEXT_UNMEASURED =
+  'Text sizes: NOT MEASURED (pdf.js could not read text metrics). Font size in pt is unknown, not absent.';
 
 export async function describeFileFactsAsync(input: FileFactInput): Promise<string> {
   const base = describeFileFacts(input);
-  if (!input.bytes || !isAv(input.mime, input.name)) return base;
+  if (!input.bytes || input.bytes.byteLength === 0) return base;
+  if (isPdf(input.mime, input.name)) {
+    try {
+      const metrics = await pdfTextMetrics(input.bytes);
+      return metrics.length ? `${base}\n${metrics.join('\n')}` : base;
+    } catch {
+      return `${base}\n${PDF_TEXT_UNMEASURED}`;
+    }
+  }
+  if (!isAv(input.mime, input.name)) return base;
   const probed = await avFacts(input.bytes, input.name);
   return `${base}\n${probed ?? AV_UNMEASURED}`;
 }
 
 /** False when a probe failed, so the facts must not be cached for re-runs. */
 export function factsFullyMeasured(facts: string): boolean {
-  return !facts.includes(AV_UNMEASURED) && factsCurrent(facts);
+  return !facts.includes(AV_UNMEASURED) && !facts.includes(PDF_TEXT_UNMEASURED) && factsCurrent(facts);
 }
 
 export interface AudioLevels {
@@ -311,8 +324,12 @@ function isAv(mime: string, name: string): boolean {
   return /^(video|audio)\//.test(mime) || /\.(mp4|mov|m4v|webm|avi|mkv|mp3|wav|m4a|aac)$/i.test(name);
 }
 
+function isPdf(mime: string, name: string): boolean {
+  return mime === 'application/pdf' || /\.pdf$/i.test(name);
+}
+
 function factsFromBytes(name: string, mime: string, bytes: Uint8Array): string[] {
-  if (mime === 'application/pdf' || /\.pdf$/i.test(name)) return pdfFacts(bytes);
+  if (isPdf(mime, name)) return pdfFacts(bytes);
   return imageFacts(bytes);
 }
 
@@ -354,12 +371,93 @@ function pdfFacts(bytes: Uint8Array): string[] {
   if (producer) lines.push(`Producer: ${producer}`);
   const creator = pdfString(text, 'Creator');
   if (creator) lines.push(`Creator: ${creator}`);
+  const embedded = pdfEmbeddedFonts(text);
+  if (embedded.length) lines.push(`Embedded fonts: ${embedded.join(', ')}`);
   return lines;
 }
 
 function pdfString(text: string, key: string): string | null {
   const match = text.match(new RegExp(`/${key}\\s*\\(([^)]{1,120})\\)`));
   return match?.[1]?.trim() || null;
+}
+
+/** BaseFont names from the PDF dictionary (sync; complements pdf.js metrics). */
+function pdfEmbeddedFonts(text: string): string[] {
+  const names = new Set<string>();
+  for (const match of text.matchAll(/\/BaseFont\s*\/([^\s\/\[\(\)>]+)/g)) {
+    const raw = cleanPdfFontName(match[1] ?? '');
+    if (raw) names.add(raw);
+  }
+  for (const match of text.matchAll(/\/BaseFont\s*\(([^)]{1,120})\)/g)) {
+    const raw = cleanPdfFontName(match[1] ?? '');
+    if (raw) names.add(raw);
+  }
+  return [...names].sort((a, b) => a.localeCompare(b));
+}
+
+function cleanPdfFontName(name: string): string {
+  const trimmed = name.replace(/^[\+#]*Subsets?/i, '').replace(/^[A-Z]{6}\+/, '').trim();
+  return trimmed && trimmed !== 'Identity-H' ? trimmed : '';
+}
+
+function formatPdfPt(pt: number): string {
+  if (!Number.isFinite(pt) || pt <= 0) return '';
+  const rounded = Math.round(pt * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+const MAX_PDF_METRIC_PAGES = 40;
+const MAX_PDF_SIZE_SAMPLES = 40;
+
+/** pdf.js text sizes (user-space pt) and font families used on the page. */
+async function pdfTextMetrics(bytes: Uint8Array): Promise<string[]> {
+  const doc = await getDocument({ data: Uint8Array.from(bytes), verbosity: 0, useSystemFonts: true }).promise;
+  try {
+    const sizes = new Set<number>();
+    const fonts = new Set<string>();
+    const samples: string[] = [];
+    const pageCount = Math.min(doc.numPages, MAX_PDF_METRIC_PAGES);
+    for (let index = 1; index <= pageCount; index += 1) {
+      const page = await doc.getPage(index);
+      const content = await page.getTextContent();
+      for (const style of Object.values(content.styles)) {
+        const family = cleanPdfFontName(style.fontFamily ?? '');
+        if (family) fonts.add(family);
+      }
+      for (const item of content.items) {
+        if (!('str' in item) || typeof item.str !== 'string') continue;
+        const text = item.str.replace(/\s+/g, ' ').trim();
+        if (!text) continue;
+        const transform = item.transform;
+        const a = Number(transform?.[0] ?? 0);
+        const b = Number(transform?.[1] ?? 0);
+        const pt = Math.hypot(a, b);
+        if (!(pt > 0.5 && pt < 500)) continue;
+        const rounded = Math.round(pt * 10) / 10;
+        sizes.add(rounded);
+        const label = formatPdfPt(rounded);
+        if (label && samples.length < MAX_PDF_SIZE_SAMPLES) {
+          const clipped = text.length > 48 ? `${text.slice(0, 47)}…` : text;
+          samples.push(`  Page ${index}: ${label} pt "${clipped}"`);
+        }
+      }
+    }
+    const lines: string[] = [];
+    if (fonts.size) lines.push(`Fonts used in text (pdf.js): ${[...fonts].sort((a, b) => a.localeCompare(b)).join(', ')}`);
+    if (sizes.size) {
+      const listed = [...sizes]
+        .sort((a, b) => a - b)
+        .map(formatPdfPt)
+        .filter(Boolean);
+      lines.push(`Text sizes used (pt): ${listed.join(', ')}`);
+      lines.push('Text size samples (pdf.js, authoritative for pt claims):', ...samples);
+    } else {
+      lines.push('Text sizes used (pt): (none readable)');
+    }
+    return lines;
+  } finally {
+    await doc.cleanup();
+  }
 }
 
 function imageFacts(bytes: Uint8Array): string[] {

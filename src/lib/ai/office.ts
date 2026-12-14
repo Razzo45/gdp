@@ -152,6 +152,41 @@ function fontsIn(xml: string): string[] {
   return [...new Set([...xml.matchAll(/typeface="([^"]+)"/g)].map((m) => m[1] ?? '').filter((f) => f && !f.startsWith('+')))];
 }
 
+/** OOXML `sz` is hundredths of a point. */
+function formatRunPt(hundredths: number): string {
+  const pt = hundredths / 100;
+  if (!Number.isFinite(pt) || pt <= 0) return '';
+  return Number.isInteger(pt) ? String(pt) : (Math.round(pt * 10) / 10).toString();
+}
+
+function clipFactText(text: string, max = 48): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= max) return clean;
+  return `${clean.slice(0, max - 1)}…`;
+}
+
+/**
+ * Explicit a:rPr sz= on text runs (authoritative pt for PPTX typography seats).
+ * Runs without sz inherit theme/placeholder defaults and are omitted.
+ */
+function runSizesIn(xml: string): { pts: number[]; samples: string[] } {
+  const pts = new Set<number>();
+  const samples: string[] = [];
+  for (const match of xml.matchAll(/<a:r\b[\s\S]*?<\/a:r>/g)) {
+    const run = match[0]!;
+    const sz = run.match(/<a:rPr\b[^>]*\ssz="(\d+)"/)?.[1];
+    if (!sz) continue;
+    const hundredths = Number(sz);
+    const label = formatRunPt(hundredths);
+    if (!label) continue;
+    const pt = hundredths / 100;
+    pts.add(pt);
+    const text = texts(run, /<a:t[^>]*>([^<]*)<\/a:t>/g).join('').trim();
+    if (text && samples.length < 16) samples.push(`${label} pt "${clipFactText(text)}"`);
+  }
+  return { pts: [...pts].sort((a, b) => a - b), samples };
+}
+
 /** Human-readable fact sheet, one fact per line. */
 export async function officeManifest(bytes: Uint8Array, kind: OfficeKind): Promise<string> {
   const zip = await JSZip.loadAsync(bytes);
@@ -179,6 +214,8 @@ export async function officeManifest(bytes: Uint8Array, kind: OfficeKind): Promi
     let animations = 0;
     const fonts = new Set<string>();
     const titles: string[] = [];
+    const allPts = new Set<number>();
+    const sizeSamples: string[] = [];
     for (const [index, name] of slides.entries()) {
       const xml = await zip.file(name)!.async('string');
       if (/<p:sld[^>]*\sshow="0"/.test(xml)) hidden += 1;
@@ -188,6 +225,11 @@ export async function officeManifest(bytes: Uint8Array, kind: OfficeKind): Promi
       if (/<p:transition\b/.test(xml)) transitions += 1;
       if (/<p:timing\b/.test(xml)) animations += 1;
       for (const f of fontsIn(xml)) fonts.add(f);
+      const sizes = runSizesIn(xml);
+      for (const pt of sizes.pts) allPts.add(pt);
+      for (const sample of sizes.samples) {
+        if (sizeSamples.length < 40) sizeSamples.push(`  Slide ${index + 1}: ${sample}`);
+      }
       const title = xml.match(/<p:ph[^>]*type="(?:ctrTitle|title)"[\s\S]*?<\/p:sp>/)?.[0];
       const titleText = title ? texts(title, /<a:t[^>]*>([^<]*)<\/a:t>/g).join(' ').trim() : '';
       titles.push(`  ${index + 1}. ${titleText || '(no title placeholder)'}`);
@@ -202,6 +244,14 @@ export async function officeManifest(bytes: Uint8Array, kind: OfficeKind): Promi
     const themeFonts = fontsIn((await zip.file('ppt/theme/theme1.xml')?.async('string')) ?? '');
     if (themeFonts.length) lines.push(`Theme fonts: ${themeFonts.join(', ')}`);
     if (fonts.size) lines.push(`Fonts used on slides: ${[...fonts].sort().join(', ')}`);
+    if (allPts.size) {
+      const listed = [...allPts]
+        .sort((a, b) => a - b)
+        .map((pt) => formatRunPt(pt * 100))
+        .filter(Boolean);
+      lines.push(`Font sizes used on slides (pt): ${listed.join(', ')}`);
+      lines.push('Font size samples (a:sz, authoritative for pt claims):', ...sizeSamples);
+    }
     lines.push('Slide titles:', ...titles);
     const pictures = await picturesOf(zip, slides);
     if (pictures.length) {

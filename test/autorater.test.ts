@@ -38,6 +38,12 @@ describe('autorater policy', () => {
     expect(AUTORATER_SYSTEM).toMatch(/stills may crop instead of stretch/i);
   });
 
+  it('requires FILE FACTS for font size in pt and forbids inventing pt values', () => {
+    expect(AUTORATER_SYSTEM).toMatch(/font size not present in FILE FACTS/);
+    expect(AUTORATER_SYSTEM).toMatch(/Never invent, guess, or eye-estimate a pt/i);
+    expect(AUTORATER_SYSTEM).toMatch(/Font sizes used on slides \(pt\)|Text sizes used \(pt\)/);
+  });
+
   it('grades each seat as if it travelled alone even when several share a call', () => {
     expect(AUTORATER_SYSTEM).toMatch(/as if it were (the only statement|sent alone)/i);
     expect(AUTORATER_SYSTEM).toMatch(/shared files\s+are not shared verdicts/i);
