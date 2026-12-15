@@ -24,6 +24,7 @@ describe('autorater policy', () => {
     expect(AUTORATER_SYSTEM).not.toMatch(/Refer to seats as Seat 8 in evidence/i);
     expect(AUTORATER_SYSTEM).toMatch(/Put the seat id only in "id"/i);
     expect(AUTORATER_SYSTEM).toMatch(/do not write Seat 8/i);
+    expect(AUTORATER_SYSTEM).toMatch(/"evidence":.*"answer"/s);
   });
 
   it('does not treat JPEG slide stills as the deliverable being a JPEG instead of a PPTX', () => {
