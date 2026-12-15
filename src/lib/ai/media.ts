@@ -204,18 +204,21 @@ export async function prepareFile(
   if (canReuseStagedUri(mime, file.name)) await rememberFileFacts(digest, facts);
 
   if (mime === 'image/svg+xml' || /\.svg$/i.test(file.name)) {
-    const text = Buffer.from(file.bytes).toString('utf8');
+    // Gemini rejects image/svg+xml as media (inline or Files API URI) with
+    // INVALID_ARGUMENT / "empty, corrupted, or malformed". Always send markup
+    // as text — split across SEND_TEXT_CHARS parts like HTML/CSS.
+    const raw = Buffer.from(file.bytes).toString('utf8');
+    const budget = typeof textLimit === 'number' && textLimit >= 0 ? textLimit : MAX_STANDALONE_TEXT_CHARS;
+    const limited = Math.min(budget, raw.length);
+    const text = raw.slice(0, limited);
+    const clipped = limited < raw.length;
+    const note = clipped
+      ? `SVG markup truncated to ${limited} of ${raw.length} chars for the archive text budget. Prefer a PNG/PDF sibling when present.`
+      : `SVG markup (${raw.length} chars, not rasterised). Gemini cannot accept image/svg+xml as media; read the markup or a PNG/PDF sibling.`;
     if (text.length > SEND_TEXT_CHARS) {
-      return {
-        ...base,
-        delivery: 'native',
-        parts: [
-          `${label}\n${facts}\nSVG attached in full (${text.length} chars). Inspect the attached file, not a clipped digest.`,
-          await mediaPart({ bytes: file.bytes, mime: 'image/svg+xml', sha256: digest, name: file.name, label, stage }),
-        ],
-      };
+      return { ...base, delivery: 'text_digest', parts: [`${label}\n${facts}\n${note}`, ...sourceFileParts(file.name, text)] };
     }
-    return { ...base, delivery: 'text_digest', parts: [`${label}\n${facts}\nSVG markup (not rasterised):\n${text}\n--- end ---`] };
+    return { ...base, delivery: 'text_digest', parts: [`${label}\n${facts}\n${note}\n--- markup ---\n${text}\n--- end ---`] };
   }
 
   if (NATIVE_MIME.test(mime) || /^(application\/(javascript|x-javascript|json))$/.test(mime)) {
@@ -552,8 +555,8 @@ function archiveMemberKind(name: string): 'html' | 'css' | 'script' | 'json' | '
   if (/\.css$/i.test(base)) return 'css';
   if (/\.(js|mjs|cjs|jsx|ts|tsx)$/i.test(base)) return 'script';
   if (/\.json$/i.test(base)) return 'json';
-  if (/\.(txt|md|csv|tsv|srt)$/i.test(base)) return 'text';
-  if (/\.(png|jpe?g|webp|gif|heic|heif|svg)$/i.test(base)) return 'image';
+  if (/\.(txt|md|csv|tsv|srt|svg)$/i.test(base)) return 'text';
+  if (/\.(png|jpe?g|webp|gif|heic|heif)$/i.test(base)) return 'image';
   if (/\.(woff2?|ttf|otf|eot)$/i.test(base)) return 'font';
   return 'other';
 }

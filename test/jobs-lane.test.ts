@@ -105,5 +105,7 @@ describe('catalog identity + URI reuse', () => {
     expect(canReuseStagedUri('video/mp4', 'golden.mp4')).toBe(true);
     expect(canReuseStagedUri('application/pdf', 'brief.pdf')).toBe(true);
     expect(canReuseStagedUri('application/vnd.openxmlformats-officedocument.presentationml.presentation', 'deck.pptx')).toBe(false);
+    expect(canReuseStagedUri('image/svg+xml', 'mark.svg')).toBe(false);
+    expect(canReuseStagedUri('image/png', 'mark.svg')).toBe(false);
   });
 });
