@@ -83,9 +83,10 @@ export function isStatementLane(payload: Record<string, unknown> | null | undefi
   return ids.length > 0 && ids.length <= STATEMENT_LANE_MAX;
 }
 
-/** Images, AV, PDF can ride a live Files API URI. Size facts still come from the stored byte count. Office/zip still need bytes for package FILE FACTS. */
+/** Images, AV, PDF can ride a live Files API URI. Size facts still come from the stored byte count. Office/zip still need bytes for package FILE FACTS. SVG must not reuse a URI — Gemini 400s image/svg+xml media. */
 export function canReuseStagedUri(mime: string, name: string): boolean {
   const clean = mime.toLowerCase().split(';')[0]?.trim() ?? '';
+  if (clean === 'image/svg+xml' || /\.svg$/i.test(name)) return false;
   if (/^(image\/|video\/|audio\/|application\/pdf)/.test(clean)) return true;
   return /\.(png|jpe?g|webp|gif|heic|heif|mp4|mov|webm|mp3|wav|m4a|pdf)$/i.test(name);
 }

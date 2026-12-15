@@ -43,15 +43,35 @@ describe('prepareFile edge cases', () => {
     expect(tight.some((part) => typeof part !== 'string')).toBe(false);
   });
 
-  it('attaches a long SVG instead of putting markup in the clipped prompt string', async () => {
-    const body = `<svg xmlns="http://www.w3.org/2000/svg">${'<rect width="1" height="1"/>'.repeat(800)}</svg>`;
+  it('sends a long SVG as split markup text, never as image/svg+xml media Gemini rejects', async () => {
+    const marker = 'ROWAN-HEARTH-LOCKUP-MARKER';
+    const body = `<svg xmlns="http://www.w3.org/2000/svg"><title>${marker}</title>${'<rect width="1" height="1"/>'.repeat(800)}</svg>`;
     expect(body.length).toBeGreaterThan(12_000);
     const prepared = await prepareFile({ id: 'v', name: 'mark.svg', mime: 'image/svg+xml', bytes: new TextEncoder().encode(body) }, 'CONSIDERED OUTPUT');
-    const text = prepared.parts.filter((part): part is string => typeof part === 'string').join('');
-    const media = prepared.parts.filter((part) => typeof part !== 'string');
-    expect(text.length).toBeLessThan(4_000);
-    expect(media).toHaveLength(1);
-    expect(media[0]).toMatchObject({ kind: 'inline', mime: 'image/svg+xml' });
+    const tight = tightenSendParts(prepared.parts);
+    const text = tight.filter((part): part is string => typeof part === 'string').join('\n');
+    const media = tight.filter((part) => typeof part !== 'string');
+    expect(prepared.delivery).toBe('text_digest');
+    expect(text).toContain(marker);
+    expect(text).toContain('<rect width="1" height="1"/>');
+    expect(media.some((part) => typeof part !== 'string' && part.mime === 'image/svg+xml')).toBe(false);
+    expect(tight.filter((part) => typeof part === 'string').every((part) => part.length <= SEND_TEXT_CHARS)).toBe(true);
+  });
+
+  it('keeps logo-packet SVGs inside a zip as text so Gemini does not 400 the grade', async () => {
+    const marker = 'PRIMARY-LOCKUP-SVG-MARKER';
+    const longSvg = `<svg xmlns="http://www.w3.org/2000/svg"><title>${marker}</title>${'<path d="M0 0"/>'.repeat(1_200)}</svg>`;
+    expect(longSvg.length).toBeGreaterThan(12_000);
+    const zip = new JSZip();
+    zip.file('01_Primary_Lockup/SVG/RH_Primary_FullColor.svg', longSvg);
+    zip.file('01_Primary_Lockup/PNG/RH_Primary_FullColor.png', Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    const prepared = await prepareFile({ id: 'z', name: 'Rowan_Hearth_Logo_Packet.zip', mime: 'application/zip', bytes }, 'SUBMITTED INPUT');
+    const tight = tightenSendParts(prepared.parts);
+    const text = tight.filter((part): part is string => typeof part === 'string').join('\n');
+    expect(prepared.delivery).toBe('archive');
+    expect(text).toContain(marker);
+    expect(tight.some((part) => typeof part !== 'string' && part.mime === 'image/svg+xml')).toBe(false);
   });
 
   it('treats JPEG bytes as an image even when the name says PowerPoint', async () => {

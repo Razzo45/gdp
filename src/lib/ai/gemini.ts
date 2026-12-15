@@ -253,6 +253,7 @@ export function inspectSendParts(parts: (string | MediaPart)[]): { textChars: nu
 }
 
 function isVisualMedia(mime: string): boolean {
+  if (mime === 'image/svg+xml') return false;
   return /^(image|video|audio)\//.test(mime) || mime === 'application/pdf';
 }
 
