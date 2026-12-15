@@ -1,6 +1,15 @@
 import 'server-only';
 
 import { z } from 'zod';
+import {
+  AUTORATER_STRICT_APPENDIX,
+  autorateStrictnessFromEnv,
+  strictnessRejectYes,
+  strictnessTemperature,
+  strictnessUsesGuards,
+  strictnessUsesPrompt,
+  type AutorateStrictness,
+} from '@/domain/autorateStrictness';
 import { acceptancePromptBlock, applyInferredScope, observationKey, resolveGradeFiles, taskBodyPromptBlock } from '@/domain/fileScope';
 import { env } from '@/lib/env';
 import { GeminiError, generateJson, tightenSendParts, type MediaPart } from '@/lib/ai/gemini';
@@ -51,6 +60,8 @@ export interface GradeInput {
   batchSize?: number;
   /** Archive/video Stability grades one batch at a time so a zip cannot fan out ten full-site prompts. */
   serialBatches?: boolean;
+  /** Override AUTORATE_STRICTNESS for dry-runs and tests (does not write the env). */
+  strictness?: AutorateStrictness;
 }
 
 export interface GradeResult {
@@ -63,18 +74,23 @@ export interface GradeResult {
   inventoryByKey: Record<string, string[]>;
 }
 
+/** Evidence field listed before answer so the model is nudged to observe first. */
 export const AutorateVerdicts = z.object({
   verdicts: z
     .array(
       z.object({
         id: z.string(),
-        answer: z.enum(['Yes', 'No']),
         evidence: z.string(),
+        answer: z.enum(['Yes', 'No']),
       }),
     )
     .min(1),
 });
 const Verdicts = AutorateVerdicts;
+
+export function autoraterSystemFor(level: AutorateStrictness): string {
+  return strictnessUsesPrompt(level) ? `${AUTORATER_SYSTEM}\n${AUTORATER_STRICT_APPENDIX}` : AUTORATER_SYSTEM;
+}
 
 const Inventory = z.object({ defects: z.array(z.string()).max(18) });
 
@@ -193,8 +209,8 @@ Rules:
   statement does not hold. Do not guess it in to make Yes. Do not invent a
   defect to make No.
 
-Return JSON only: { "verdicts": [ { "id": "<seat id like s008>", "answer": "Yes" | "No", "evidence": "<one sentence>" } ] }
-Include every seat id exactly once. Put the seat id only in "id". Evidence describes the deliverable only — do not write Seat 8, s008, or a UUID in the evidence sentence.`;
+Return JSON only: { "verdicts": [ { "id": "<seat id like s008>", "evidence": "<one sentence of what you observed>", "answer": "Yes" | "No" } ] }
+Include every seat id exactly once. Put the seat id only in "id". Write evidence from the files first, then set answer so it agrees with that evidence. Evidence describes the deliverable only — do not write Seat 8, s008, or a UUID in the evidence sentence.`;
 
 export function inventoryPromptBlock(inventory: string[]): string | null {
   if (inventory.includes(INVENTORY_UNAVAILABLE)) {
@@ -459,9 +475,27 @@ function timelineYesNeedsCitation(statement: string, evidence: string, answer: s
   return answer === 'Yes' && timelineObservation(files) && wholeDeliverableClaim(statement) && !citesInspection(evidence);
 }
 
-function acceptVerdict(statement: GradeStatement, evidence: string, answer: string, files: { outputs: PreparedFile[]; inputs: PreparedFile[] }, firstPing: boolean): boolean {
+function acceptVerdict(
+  statement: GradeStatement,
+  evidence: string,
+  answer: string,
+  files: { outputs: PreparedFile[]; inputs: PreparedFile[] },
+  firstPing: boolean,
+  strictness: AutorateStrictness = 'off',
+): boolean {
   if (!evidence) return false;
   if (timelineYesNeedsCitation(statement.statement, evidence, answer, files)) return false;
+  if (
+    strictnessRejectYes({
+      level: strictness,
+      statement: statement.statement,
+      evidence,
+      answer,
+      hasTimeline: timelineObservation(files),
+    })
+  ) {
+    return false;
+  }
   if (!firstPing) return true;
   if (META_NO_STATEMENT.test(evidence)) return false;
   if (!observationMarksUnattached(files) && CLAIMS_UNATTACHED_OR_TRUNCATED.test(evidence)) return false;
@@ -515,6 +549,8 @@ export async function defectInventory(input: Pick<GradeInput, 'outputs' | 'input
 export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
   const model = input.model ?? env().GEMINI_MODEL;
   const batchSize = input.batchSize ?? env().AUTORATE_BATCH_SIZE;
+  const strictness = input.strictness ?? autorateStrictnessFromEnv(env().AUTORATE_STRICTNESS);
+  const system = autoraterSystemFor(strictness);
   const result: GradeResult = {
     answers: {},
     evidence: {},
@@ -563,15 +599,15 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
     const scoped = inventoryRelevantTo(batch, inventory);
     const parts = gradeCallParts(files, input.taskContext, scoped, entry.allOutputs, entry.briefs, batch);
     const wanted = new Set(batch.map((s) => s.id));
-    const temperature = input.temperature ?? 0.2;
+    const temperature = input.temperature ?? strictnessTemperature(strictness);
     try {
-      const response = await generateJson({ model, system: AUTORATER_SYSTEM, parts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: gradeThinkingLevel(files) });
+      const response = await generateJson({ model, system, parts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: gradeThinkingLevel(files) });
       record(result, response);
       for (const verdict of response.value.verdicts) {
         const statement = matchStatement(batch, verdict.id);
         if (!statement || !wanted.has(statement.id)) continue;
         const evidence = verdict.evidence.trim();
-        if (!acceptVerdict(statement, evidence, verdict.answer, files, true)) continue;
+        if (!acceptVerdict(statement, evidence, verdict.answer, files, true, strictness)) continue;
         result.answers[statement.id] = verdict.answer === 'Yes';
         result.evidence[statement.id] = evidence;
         wanted.delete(statement.id);
@@ -588,8 +624,15 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
     for (const id of wanted) {
       const statement = batch.find((s) => s.id === id)!;
       try {
-        const retryParts = gradeCallParts(files, input.taskContext, inventoryRelevantTo([statement], inventory), entry.allOutputs, entry.briefs, [statement]);
-        const response = await generateJson({ model, system: AUTORATER_SYSTEM, parts: retryParts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: gradeThinkingLevel(files) });
+        const retryHint =
+          strictnessUsesPrompt(strictness) || strictnessUsesGuards(strictness)
+            ? 'RETRY: Do not cite Font Usage, usage notes, 5400K labels, WCAG claims, or other self-assessment text as proof of appearance. Observe the rendered instance (or answer No). Cite a timestamp for video free-of / consistency Yes.'
+            : null;
+        const retryParts = [
+          ...gradeCallParts(files, input.taskContext, inventoryRelevantTo([statement], inventory), entry.allOutputs, entry.briefs, [statement]),
+          ...(retryHint ? [retryHint] : []),
+        ];
+        const response = await generateJson({ model, system, parts: retryParts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: gradeThinkingLevel(files) });
         record(result, response);
         const verdict = response.value.verdicts.find((v) => matchStatement([statement], v.id)) ?? response.value.verdicts[0];
         if (!verdict) throw new GeminiError('invalid_output', 'Gemini returned no verdict for the statement.');
@@ -599,8 +642,20 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
           result.answers[id] = false;
           result.evidence[id] = UNCITED_TIMELINE_YES;
         } else {
-          result.answers[id] = verdict.answer === 'Yes';
-          result.evidence[id] = evidence;
+          const forced = strictnessRejectYes({
+            level: strictness,
+            statement: statement.statement,
+            evidence,
+            answer: verdict.answer,
+            hasTimeline: timelineObservation(files),
+          });
+          if (forced) {
+            result.answers[id] = false;
+            result.evidence[id] = forced;
+          } else {
+            result.answers[id] = verdict.answer === 'Yes';
+            result.evidence[id] = evidence;
+          }
         }
       } catch (error) {
         result.errors[id] = error instanceof GeminiError ? error.message : 'Grading failed.';

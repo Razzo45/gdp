@@ -54,6 +54,12 @@ const Schema = z
      */
     GEMINI_MOCK: z.enum(['0', '1']).default('0'),
     AUTORATE_BATCH_SIZE: z.coerce.number().int().min(1).max(25).default(1),
+    /**
+     * Autorater strictness tune-up. Default off so prod behaviour is unchanged
+     * until shadow-runs clear. See src/domain/autorateStrictness.ts.
+     * off | prompt | guards | full
+     */
+    AUTORATE_STRICTNESS: z.enum(['off', 'prompt', 'guards', 'full']).default('off'),
 
     WIRESTOCK_API_BASE_URL: z.string().url().default('https://api.wirestock.io/data-program/core'),
     WIRESTOCK_API_TOKEN: z.string().min(1).optional(),
