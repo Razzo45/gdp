@@ -329,4 +329,42 @@ describe('multi-file golden pack scope', () => {
     expect(prepareOutputIds(pack, laneNeeded)).toEqual([lighthouseHtml.id, lighthouseMp4.id]);
     expect(prepareOutputIds(pack, [lighthouseHtml.id, lighthouseMp4.id])).toEqual([lighthouseHtml.id, lighthouseMp4.id]);
   });
+
+  it('overrides a stale mp4 pin when the statement names the HTML file by type', () => {
+    const statement =
+      'Playback controls in the HTML file stay unobtrusive so they do not obstruct the central 16:9 lighthouse framing during live lobby display.';
+    expect(inferFileScope(statement, [], pack).outputFile).toBe('V05_lighthouse-in-a-storm_v2.html');
+    const resolved = resolveGradeFiles(
+      { scope: 'output', outputFile: 'lighthouse.mp4', inputFileIds: [], statement },
+      pack,
+      [],
+    );
+    expect(resolved).toMatchObject({ ok: true, allOutputs: false });
+    if (resolved.ok) expect(resolved.outputs.map((f) => f.name)).toEqual(['V05_lighthouse-in-a-storm_v2.html']);
+  });
+
+  it('observes both files when the statement compares .mp4 to the HTML file, even with a stale mp4 pin', () => {
+    const statement =
+      'The delivered .mp4 video renders the exact same 3D lighthouse geometry, storm sea, and camera choreography shown in the delivered HTML file.';
+    expect(inferFileScope(statement, [], pack).outputFile).toBeNull();
+    const resolved = resolveGradeFiles(
+      { scope: 'output', outputFile: 'lighthouse.mp4', inputFileIds: [], statement },
+      pack,
+      [],
+    );
+    expect(resolved).toMatchObject({ ok: true, allOutputs: true });
+    if (resolved.ok) expect(resolved.outputs.map((f) => f.name)).toEqual(['V05_lighthouse-in-a-storm_v2.html', 'lighthouse.mp4']);
+  });
+
+  it('does not treat a bare "video" scene claim as an mp4 type pin', () => {
+    const statement = 'Around 4.5 seconds, an oversized wave strikes the rocky base of the lighthouse in the video.';
+    expect(inferFileScope(statement, [], pack).outputFile).toBeNull();
+    const resolved = resolveGradeFiles(
+      { scope: 'output', outputFile: null, inputFileIds: [], statement },
+      pack,
+      [],
+    );
+    expect(resolved).toMatchObject({ ok: true, allOutputs: true });
+    if (resolved.ok) expect(resolved.outputs).toHaveLength(2);
+  });
 });

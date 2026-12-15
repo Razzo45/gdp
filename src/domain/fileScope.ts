@@ -5,10 +5,12 @@
  *
  * Default (`outputFile` null / auto) is the current set — every Golden on
  * Golden autorate, every AI output on Stability. A statement that uniquely
- * names a file (full name, or a filename-like basename), or an explicit pin,
- * narrows to that file. Plural / set wording ("both delivered files", "all
- * deliverables", …) always keeps the full set, even over a stored single-file
- * pin. `*` is the same set-level observation, kept as a curator override.
+ * names a file (full name, filename-like basename, or type/extension language
+ * such as "the HTML file" / "delivered .mp4"), or an explicit pin, narrows to
+ * that file. Type matches override a stale opposite-type pin. Plural / set
+ * wording ("both delivered files", "all deliverables", …) always keeps the
+ * full set, even over a stored single-file pin. `*` is the same set-level
+ * observation, kept as a curator override.
  *
  * Job staging always downloads the full pack (`prepareOutputIds`); seat scope
  * only changes what the grade prompt observes.
@@ -130,6 +132,30 @@ export function statementNamesFile(statement: string, file: ScopeFile): boolean 
   return text.includes(base);
 }
 
+function extensionOf(name: string): string {
+  const at = name.lastIndexOf('.');
+  return at === -1 ? '' : name.slice(at + 1).toLowerCase();
+}
+
+/**
+ * True when the statement refers to this file by type/extension language
+ * ("the HTML file", "delivered .mp4 video") rather than by basename.
+ * Bare "video" / "image" scene wording does not count — that would pin every
+ * motion seat to the mp4 when an HTML sibling exists.
+ */
+export function statementRefersToFileKind(statement: string, file: ScopeFile): boolean {
+  if (genericLabel(file.name)) return false;
+  const ext = extensionOf(file.name);
+  const text = statement.toLowerCase();
+  if (ext === 'html' || ext === 'htm') {
+    return /\bhtml(?:5)?\b|\.html?\b/.test(text);
+  }
+  if (/^(mp4|m4v|mov|webm|mkv)$/.test(ext)) {
+    return /\.mp4\b|\bmp4\b|\b(?:delivered|exported|attached|output)\s+video\b|\bvideo\s+file\b/.test(text);
+  }
+  return false;
+}
+
 /**
  * Output ids to download and fingerprint for a grading job.
  * Always the full current pack so a statement-lane regrade keeps the same
@@ -140,17 +166,12 @@ export function prepareOutputIds(pack: readonly ScopeFile[], _neededOutputIds?: 
 }
 
 function uniqueMatches<T extends ScopeFile>(statement: string, files: readonly T[]): T[] {
-  const hits = files.filter((file) => statementNamesFile(statement, file));
+  const hits = files.filter((file) => statementNamesFile(statement, file) || statementRefersToFileKind(statement, file));
   const ids = new Set(hits.map((file) => file.id));
   if (ids.size !== hits.length) return [];
   const labels = hits.map((file) => normalized(file.name));
   if (labels.some((label) => labels.filter((other) => other === label).length > 1)) return [];
   return hits;
-}
-
-function extensionOf(name: string): string {
-  const at = name.lastIndexOf('.');
-  return at === -1 ? '' : name.slice(at + 1).toLowerCase();
 }
 
 function needsSubmittedInput(statement: string): boolean {
