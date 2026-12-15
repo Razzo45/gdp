@@ -9,8 +9,10 @@ import {
   inferFileScope,
   isDefaultScope,
   observationKey,
+  prepareOutputIds,
   resolveGradeFiles,
   statementNamesFile,
+  statementRefersToAllOutputs,
   TASK_BODY,
   taskBodyPromptBlock,
 } from '@/domain/fileScope';
@@ -20,6 +22,8 @@ const deck = { id: 'out-1', name: 'q3-regional-deck.pptx' };
 const notes = { id: 'out-2', name: 'speaker-notes.pdf' };
 const guide = { id: 'in-1', name: 'brand-guide.pdf' };
 const brief = { id: 'in-2', name: 'arvella-brief.docx' };
+const lighthouseMp4 = { id: '2817e421-63cd-44b5-8d49-ba3ed75a6602', name: 'lighthouse.mp4' };
+const lighthouseHtml = { id: 'f3b7f88c-3f3d-4dea-a729-07ee6b03f4cd', name: 'V05_lighthouse-in-a-storm_v2.html' };
 
 describe('describeNamedFiles', () => {
   it('replaces name.extension with a role descriptor', () => {
@@ -43,6 +47,12 @@ describe('statementNamesFile', () => {
 
   it('matches a long basename so "brand-guide" finds brand-guide.pdf', () => {
     expect(statementNamesFile('Colours follow the brand-guide.', guide)).toBe(true);
+  });
+
+  it('does not treat a prose word as a basename file reference', () => {
+    const video = { id: 'v1', name: 'lighthouse.mp4' };
+    expect(statementNamesFile('The lighthouse optic rotates counterclockwise.', video)).toBe(false);
+    expect(statementNamesFile('Playback uses lighthouse.mp4 without captions.', video)).toBe(true);
   });
 });
 
@@ -251,5 +261,72 @@ describe('isDefaultScope', () => {
   it('is only the unset factory row', () => {
     expect(isDefaultScope({ scope: 'output', outputFile: null, inputFileIds: [] })).toBe(true);
     expect(isDefaultScope({ scope: 'output', outputFile: ALL_OUTPUTS, inputFileIds: [] })).toBe(false);
+  });
+});
+
+describe('statementRefersToAllOutputs', () => {
+  it('detects plural / set deliverable wording', () => {
+    expect(statementRefersToAllOutputs('The optic rotates in both delivered files.')).toBe(true);
+    expect(statementRefersToAllOutputs('Colour matches across all deliverables.')).toBe(true);
+    expect(statementRefersToAllOutputs('Each file shows the same tower bands.')).toBe(true);
+    expect(statementRefersToAllOutputs('The two files share the same camera path.')).toBe(true);
+    expect(statementRefersToAllOutputs('Every golden file is free of captions.')).toBe(true);
+  });
+
+  it('stays false for ordinary single-deliverable claims', () => {
+    expect(statementRefersToAllOutputs('The lighthouse optic rotates counterclockwise.')).toBe(false);
+    expect(statementRefersToAllOutputs('The title slide names the Q3 review.')).toBe(false);
+  });
+});
+
+describe('multi-file golden pack scope', () => {
+  const pack = [lighthouseHtml, lighthouseMp4];
+
+  it('does not pin a prose "lighthouse" seat when two goldens exist', () => {
+    expect(inferFileScope('The lighthouse optic rotates counterclockwise.', [], pack)).toEqual({
+      scope: 'output',
+      outputFile: null,
+      inputFileIds: [],
+    });
+    const resolved = resolveGradeFiles(
+      { scope: 'output', outputFile: null, inputFileIds: [], statement: 'The lighthouse optic rotates counterclockwise.' },
+      pack,
+      [],
+    );
+    expect(resolved).toMatchObject({ ok: true, allOutputs: true });
+    if (resolved.ok) expect(resolved.outputs.map((f) => f.name)).toEqual(['V05_lighthouse-in-a-storm_v2.html', 'lighthouse.mp4']);
+  });
+
+  it('keeps an explicit single-file reference when the full name is present', () => {
+    expect(inferFileScope('Playback of lighthouse.mp4 has no audio stream.', [], pack)).toEqual({
+      scope: 'output',
+      outputFile: 'lighthouse.mp4',
+      inputFileIds: [],
+    });
+    const resolved = resolveGradeFiles(
+      { scope: 'output', outputFile: null, inputFileIds: [], statement: 'Playback of lighthouse.mp4 has no audio stream.' },
+      pack,
+      [],
+    );
+    expect(resolved).toMatchObject({ ok: true, allOutputs: false });
+    if (resolved.ok) expect(resolved.outputs.map((f) => f.name)).toEqual(['lighthouse.mp4']);
+  });
+
+  it('forces the full pack for "both delivered files" even with a stored single-file pin', () => {
+    const statement = 'The lighthouse optic rotates counterclockwise when viewed from directly above in both delivered files.';
+    expect(inferFileScope(statement, [], pack).outputFile).toBeNull();
+    const resolved = resolveGradeFiles(
+      { scope: 'output', outputFile: 'lighthouse.mp4', inputFileIds: [], statement },
+      pack,
+      [],
+    );
+    expect(resolved).toMatchObject({ ok: true, allOutputs: true });
+    if (resolved.ok) expect(resolved.outputs.map((f) => f.id)).toEqual([lighthouseHtml.id, lighthouseMp4.id]);
+  });
+
+  it('stages the full pack for a statement-lane regrade fingerprint', () => {
+    const laneNeeded = [lighthouseMp4.id];
+    expect(prepareOutputIds(pack, laneNeeded)).toEqual([lighthouseHtml.id, lighthouseMp4.id]);
+    expect(prepareOutputIds(pack, [lighthouseHtml.id, lighthouseMp4.id])).toEqual([lighthouseHtml.id, lighthouseMp4.id]);
   });
 });

@@ -5,7 +5,7 @@ import { db } from '@/db/client';
 import { goldenRatings, stabilityPasses, submissions, type Job, type JobStage, type RubricStatement } from '@/db/schema';
 import { statementHash } from '@/domain/fingerprint';
 import { scoreBreakdown, STABILITY_PASSES } from '@/domain/gates';
-import { acceptanceCriteriaText, applyInferredScope, resolveGradeFiles } from '@/domain/fileScope';
+import { acceptanceCriteriaText, applyInferredScope, prepareOutputIds, resolveGradeFiles } from '@/domain/fileScope';
 import { analyzeDiscrimination } from '@/domain/discrimination';
 import { jsonbSafe } from '@/domain/jsonbSafe';
 import { isStatementLane, stabilityGradeBatchSize, stabilityGradesInParallel } from '@/domain/jobs';
@@ -250,7 +250,8 @@ export async function runGoldenAutorate(ctx: JobContext): Promise<Record<string,
         : `Preparing ${goldenMeta.length} Golden files`,
   });
   const [golden, inputs] = await Promise.all([
-    prepareCatalogFiles(submission, 'golden', 'CONSIDERED OUTPUT', needed.outputIds),
+    // Full pack always — seat scope narrows the prompt only. Lane regrades keep the same fingerprint.
+    prepareCatalogFiles(submission, 'golden', 'CONSIDERED OUTPUT', prepareOutputIds(goldenMeta, needed.outputIds)),
     needed.inputIds.length ? prepareCatalogFiles(submission, 'inputs', 'SUBMITTED INPUT', needed.inputIds) : Promise.resolve({ files: [], fingerprint: '' }),
   ]);
   const outputs = golden.files;

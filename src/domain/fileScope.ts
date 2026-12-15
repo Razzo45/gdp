@@ -5,8 +5,13 @@
  *
  * Default (`outputFile` null / auto) is the current set — every Golden on
  * Golden autorate, every AI output on Stability. A statement that uniquely
- * names a file, or an explicit pin, narrows to that file. `*` is the same
- * set-level observation, kept as a curator override.
+ * names a file (full name, or a filename-like basename), or an explicit pin,
+ * narrows to that file. Plural / set wording ("both delivered files", "all
+ * deliverables", …) always keeps the full set, even over a stored single-file
+ * pin. `*` is the same set-level observation, kept as a curator override.
+ *
+ * Job staging always downloads the full pack (`prepareOutputIds`); seat scope
+ * only changes what the grade prompt observes.
  */
 
 export type StatementScope = 'output' | 'inputs';
@@ -94,14 +99,44 @@ function genericLabel(name: string): boolean {
   return /^(input file|file|attachment|image|video|audio|document)\s*\d*$/i.test(name.trim());
 }
 
-/** Statement text must name the file (full name, or a basename of at least 6 characters). */
+/**
+ * Basename alone counts as a file reference only when it looks filename-like
+ * (hyphen, underscore, or a digit) — not a prose word such as "lighthouse".
+ */
+function basenameLooksLikeFilename(base: string): boolean {
+  return base.length >= 6 && (/[-_]/.test(base) || /\d/.test(base));
+}
+
+/**
+ * True when the statement talks about the whole deliverable set rather than one file.
+ * Those seats must observe every current golden / AI output.
+ */
+export function statementRefersToAllOutputs(statement: string): boolean {
+  const text = statement.toLowerCase();
+  if (/\bdelivered files\b/.test(text)) return true;
+  if (/\b(the two|both of the|all of the|each of the)\b[^.]{0,48}\b(files?|deliverables?|outputs?)\b/.test(text)) return true;
+  if (/\b(both|all|each|every)\b[^.]{0,60}\b(files?|deliverables?|outputs?|goldens?)\b/.test(text)) return true;
+  return false;
+}
+
+/** Statement text must name the file: full name with extension, or a filename-like basename. */
 export function statementNamesFile(statement: string, file: ScopeFile): boolean {
   if (genericLabel(file.name)) return false;
   const text = normalized(statement);
   const full = normalized(file.name);
   const base = baseName(file.name);
   if (full.length >= 4 && text.includes(full)) return true;
-  return base.length >= 6 && text.includes(base);
+  if (!basenameLooksLikeFilename(base)) return false;
+  return text.includes(base);
+}
+
+/**
+ * Output ids to download and fingerprint for a grading job.
+ * Always the full current pack so a statement-lane regrade keeps the same
+ * pack fingerprint as a full Golden run; seat scope only narrows the prompt.
+ */
+export function prepareOutputIds(pack: readonly ScopeFile[], _neededOutputIds?: readonly string[]): string[] {
+  return pack.map((file) => file.id);
 }
 
 function uniqueMatches<T extends ScopeFile>(statement: string, files: readonly T[]): T[] {
@@ -157,10 +192,12 @@ function inferInputIds(statement: string, inputs: readonly ScopeFile[]): string[
 }
 
 export function inferFileScope(statement: string, inputs: readonly ScopeFile[], outputs: readonly ScopeFile[]): SeatScope {
+  const inputFileIds = inferInputIds(statement, inputs);
+  const scope: StatementScope = inputFileIds.length > 0 ? 'inputs' : 'output';
+  if (statementRefersToAllOutputs(statement)) return { scope, outputFile: null, inputFileIds };
   const namedOutputs = uniqueMatches(statement, outputs);
   const outputFile = namedOutputs.length === 1 && outputs.length > 1 ? namedOutputs[0]!.name : null;
-  const inputFileIds = inferInputIds(statement, inputs);
-  return { scope: inputFileIds.length > 0 ? 'inputs' : 'output', outputFile, inputFileIds };
+  return { scope, outputFile, inputFileIds };
 }
 
 /**
@@ -196,6 +233,7 @@ export function latestOutput<T>(outputs: readonly T[]): T | undefined {
 export function consideredOutputs<T extends ScopeFile>(seat: SeatScope & { statement?: string }, outputs: readonly T[]): T[] {
   if (outputs.length === 0) return [];
   if (isAllOutputs(seat.outputFile)) return [...outputs];
+  if (seat.statement && statementRefersToAllOutputs(seat.statement)) return [...outputs];
   const named = seat.statement ? uniqueMatches(seat.statement, outputs) : [];
   if (named.length === 1) return named;
   if (named.length > 1) return named;
