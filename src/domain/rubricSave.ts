@@ -55,12 +55,17 @@ export function rubricSaveSnapshotEqual(a: RubricSaveSnapshot, b: RubricSaveSnap
  * After a rubric PUT returns, only echo server rows for seats whose local draft
  * still matches the upsert we sent. Mid-flight typing stays local and dirty so
  * controlled inputs are not reset under the caret.
+ *
+ * A rejected save (`rejected`) must not put the previous sentence back. If the
+ * server row's statement is not the one we sent, the local sentence stays and
+ * the seat stays dirty so the edit retries at the new revision.
  */
 export function mergeRubricSaveDrafts<T extends RubricSaveSnapshot>(
   current: readonly T[],
   serverById: ReadonlyMap<string, T>,
   savedIds: readonly string[],
   sentById: ReadonlyMap<string, RubricSaveSnapshot>,
+  mode: 'applied' | 'rejected' = 'applied',
 ): { drafts: T[]; caughtUpIds: string[] } {
   const saved = new Set(savedIds);
   const caughtUpIds: string[] = [];
@@ -69,11 +74,43 @@ export function mergeRubricSaveDrafts<T extends RubricSaveSnapshot>(
     .map((row) => {
       if (!saved.has(row.id) || !serverById.has(row.id)) return row;
       const sent = sentById.get(row.id);
+      const server = serverById.get(row.id)!;
       if (sent && rubricSaveSnapshotEqual(row, sent)) {
+        if (mode === 'rejected' && server.statement !== row.statement) return row;
         caughtUpIds.push(row.id);
-        return serverById.get(row.id)!;
+        return server;
       }
       return row;
     });
   return { drafts, caughtUpIds };
+}
+
+/**
+ * Copy server rows onto the visible drafts. A dirty or deleted seat keeps its
+ * local text. Every other seat, including one just swapped, takes the server sentence.
+ * Local-only rows that are still dirty (a new seat not saved yet) stay on the list.
+ */
+export function mergeVisibleDrafts<T extends { id: string }>(
+  current: readonly T[],
+  server: readonly T[],
+  keepLocalIds: ReadonlySet<string>,
+): T[] {
+  const localById = new Map(current.map((row) => [row.id, row]));
+  const seen = new Set<string>();
+  const next = server.map((row) => {
+    seen.add(row.id);
+    const local = localById.get(row.id);
+    if (local && keepLocalIds.has(row.id)) return local;
+    return row;
+  });
+  for (const local of current) {
+    if (!seen.has(local.id) && keepLocalIds.has(local.id)) next.push(local);
+  }
+  return next;
+}
+
+/** A stored grade belongs on screen only while the draft is still that sentence. */
+export function gradeMatchesStatement(saved: string | null | undefined, draft: string): boolean {
+  if (saved == null) return true;
+  return saved.trim() === draft.trim();
 }

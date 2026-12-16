@@ -10,6 +10,7 @@ import {
   strictnessUsesPrompt,
   type AutorateStrictness,
 } from '@/domain/autorateStrictness';
+import { mixedDeliverableNote, passesContradictedByRun, rejectRecordedPass } from '@/domain/gradeEvidence';
 import { acceptancePromptBlock, applyInferredScope, observationKey, resolveGradeFiles, taskBodyPromptBlock } from '@/domain/fileScope';
 import { env } from '@/lib/env';
 import { GeminiError, generateJson, tightenSendParts, type MediaPart } from '@/lib/ai/gemini';
@@ -179,7 +180,10 @@ Rules:
 - Soft presence is not enough when the statement requires a match, a measurement
   or a free-of check.
 - MULTIPLE DELIVERABLES: if a statement applies to all deliverables and any one
-  of them fails the claim, answer No.
+  of them fails the claim, answer No. HTML, CSS, and JS source, comments, and
+  constants are not an observation of a video, image, or screenshot sibling.
+  Judge each file the statement names. Do not answer Yes when the evidence says
+  the check failed or describes the opposite of the direction the statement names.
 - DEFECT_INVENTORY is a hint list, not a finding. Use a listed defect only when
   it actually falsifies THIS statement (the statement is about that fault). Never
   No a seat because an unrelated defect is listed. Never quote the inventory as
@@ -396,6 +400,8 @@ function evidenceParts(
   if (body) parts.push(body);
   if (briefs.acceptanceCriteria !== undefined) parts.push(acceptancePromptBlock(briefs.acceptanceCriteria));
   parts.push(`CONSIDERED_OUTPUTS${allOutputs ? ' (every current deliverable; any one fail → No)' : ''}: ${files.outputs.map((f) => f.name).join(', ') || '(none)'}`);
+  const mixed = mixedDeliverableNote(files.outputs.map((file) => file.name));
+  if (mixed) parts.push(mixed);
   if (files.inputs.length) parts.push(`SUBMITTED_INPUTS: ${files.inputs.map((f) => f.name).join(', ')}`);
   const inventoryBlock = inventoryPromptBlock(inventory);
   if (inventoryBlock) parts.push(inventoryBlock);
@@ -607,6 +613,10 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
         const statement = matchStatement(batch, verdict.id);
         if (!statement || !wanted.has(statement.id)) continue;
         const evidence = verdict.evidence.trim();
+        if (recordUngroundedPass(result, statement, evidence, verdict.answer, files.outputs.map((file) => file.name))) {
+          wanted.delete(statement.id);
+          continue;
+        }
         if (!acceptVerdict(statement, evidence, verdict.answer, files, true, strictness)) continue;
         result.answers[statement.id] = verdict.answer === 'Yes';
         result.evidence[statement.id] = evidence;
@@ -638,6 +648,9 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
         if (!verdict) throw new GeminiError('invalid_output', 'Gemini returned no verdict for the statement.');
         const evidence = verdict.evidence.trim();
         if (!evidence) throw new GeminiError('invalid_output', 'Gemini returned a verdict with no evidence.');
+        if (recordUngroundedPass(result, statement, evidence, verdict.answer, files.outputs.map((file) => file.name))) {
+          continue;
+        }
         if (timelineYesNeedsCitation(statement.statement, evidence, verdict.answer, files)) {
           result.answers[id] = false;
           result.evidence[id] = UNCITED_TIMELINE_YES;
@@ -669,7 +682,29 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
   } else {
     await Promise.all(batches.map(gradeBatch));
   }
+  const outputNames = input.outputs.map((file) => file.name);
+  for (const flip of passesContradictedByRun(
+    input.statements.map((statement) => ({
+      id: statement.id,
+      statement: statement.statement,
+      tag: statement.tag,
+      answer: result.answers[statement.id] ?? null,
+      evidence: result.evidence[statement.id] ?? '',
+    })),
+    outputNames,
+  )) {
+    result.answers[flip.id] = false;
+    result.evidence[flip.id] = flip.evidence;
+  }
   return result;
+}
+
+function recordUngroundedPass(result: GradeResult, statement: GradeStatement, evidence: string, answer: string, outputNames: string[]): boolean {
+  const denied = rejectRecordedPass({ statement: statement.statement, tag: statement.tag, evidence, answer, outputNames });
+  if (!denied) return false;
+  result.answers[statement.id] = false;
+  result.evidence[statement.id] = denied;
+  return true;
 }
 
 function record(result: GradeResult, response: { usage: { promptTokens: number; outputTokens: number; totalTokens: number } }): void {

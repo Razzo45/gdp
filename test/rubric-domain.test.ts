@@ -9,7 +9,7 @@ import { analyzeDiscrimination, isSoftSeat } from '@/domain/discrimination';
 import { correctTag, countFamilies, familyLabels, familyOfStatement, familyOfTag, familyQuotas, guessTag, honorSeatedTag, isRubricTag, quotaCaption, quotaSpread, reseatImportedTag, reseatOverQuotaFamilies, RUBRIC_TAGS, seatedFamily, seatIndexById, seatLabel, seatsInDisplayOrder, tagStyleForGenerate, tagStyleOf, withSeatLabels, type Family } from '@/domain/rubric';
 import { catalogLooksInboundReady, submittedCatalogStatusIds } from '@/domain/catalogListState';
 import { asLegacyVerdict, assignmentSeat, factoryStatementsFromLegacy, inferLegacyPipeline, latestLegacyRun, legacyStabilityHostId, mapLegacyRoles, mapLegacySeatIds, mapLegacyStage, parseLegacyRubricRows, remapVerdicts, stabilityGroupsFromAutorate } from '@/domain/legacyImport';
-import { afterRubricSave, beginRubricSave, leftoverDirty, mergeRubricSaveDrafts, quietRubricConflict, rubricSaveSnapshotEqual } from '@/domain/rubricSave';
+import { afterRubricSave, beginRubricSave, gradeMatchesStatement, leftoverDirty, mergeRubricSaveDrafts, mergeVisibleDrafts, quietRubricConflict, rubricSaveSnapshotEqual } from '@/domain/rubricSave';
 import { workStateOf } from '@/domain/workState';
 import { normalisedWeights, scoreSeats } from '@/domain/weights';
 
@@ -701,6 +701,62 @@ describe('rubric save queue', () => {
     );
     expect(caughtUpIds).toEqual([sent.id]);
     expect(drafts[0]?.outputFile).toBe('auto');
+  });
+
+  it('does not restore the sentence a conflicting save rejected', () => {
+    const sent = {
+      id: 'seat-1',
+      statement: 'The tower incorporates an entrance door at the base.',
+      notes: '',
+      scope: 'output',
+      inputFileIds: [] as string[],
+      outputFile: null as string | null,
+      tag: 'Content - Exact',
+      family: 'content',
+      claimKey: 'door',
+    };
+    const server = { ...sent, statement: 'The tower incorporates an entrance door at the base and two windows.' };
+    const { drafts, caughtUpIds } = mergeRubricSaveDrafts([sent], new Map([[server.id, server]]), [sent.id], new Map([[sent.id, sent]]), 'rejected');
+    expect(drafts[0]?.statement).toBe(sent.statement);
+    expect(caughtUpIds).toEqual([]);
+    expect([...leftoverDirty(new Set([sent.id]), caughtUpIds)]).toEqual([sent.id]);
+  });
+
+  it('still accepts the server row when the conflicting save already has this sentence', () => {
+    const sent = {
+      id: 'seat-1',
+      statement: 'The title names the client.',
+      notes: '',
+      scope: 'output',
+      inputFileIds: [] as string[],
+      outputFile: null as string | null,
+      tag: 'Content - Exact',
+      family: 'content',
+      claimKey: null as string | null,
+    };
+    const server = { ...sent, outputFile: 'auto' };
+    const { drafts, caughtUpIds } = mergeRubricSaveDrafts([sent], new Map([[server.id, server]]), [sent.id], new Map([[sent.id, sent]]), 'rejected');
+    expect(caughtUpIds).toEqual([sent.id]);
+    expect(drafts[0]?.outputFile).toBe('auto');
+  });
+
+  it('updates a swapped seat from the server while another seat stays dirty', () => {
+    const dirty = { id: 'seat-a', statement: 'Unsaved edit on another seat.' };
+    const swapped = { id: 'seat-b', statement: 'The old sentence still on screen.' };
+    const server = [
+      { id: 'seat-a', statement: 'Server copy of the other seat.' },
+      { id: 'seat-b', statement: 'The bank sentence that was just swapped in.' },
+    ];
+    const next = mergeVisibleDrafts([dirty, swapped], server, new Set(['seat-a']));
+    expect(next.find((row) => row.id === 'seat-a')?.statement).toBe(dirty.statement);
+    expect(next.find((row) => row.id === 'seat-b')?.statement).toBe(server[1]?.statement);
+  });
+
+  it('shows a grade only when it belongs to the sentence on screen', () => {
+    expect(gradeMatchesStatement('The tower has a door.', 'The tower has a door.')).toBe(true);
+    expect(gradeMatchesStatement('The tower has a door.', 'The tower has a door')).toBe(false);
+    expect(gradeMatchesStatement('The tower has a door and two windows.', 'The tower has a door.')).toBe(false);
+    expect(gradeMatchesStatement(null, 'Anything not yet saved.')).toBe(true);
   });
 });
 

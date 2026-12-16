@@ -316,6 +316,56 @@ describe('rubric autosave with revision CAS', () => {
     expect(state.errors[statement.id]).toBeUndefined();
     expect(state.gate.ok).toBe(true);
   });
+
+  it('does not show Grading failed from a different sentence after the wording changes', async () => {
+    const s = await makeSubmission(db);
+    await claimSeat(creator, s.id, 'rubric');
+    const saved = await saveStatements(creator, s.id, {
+      revision: 0,
+      upserts: [{ tag: 'Content - Exact', statement: 'The tower incorporates an entrance door at the base.', notes: '', scope: 'output', inputFileIds: [], outputFile: null }],
+      deletes: [],
+    });
+    const statement = saved.statements[0]!;
+    const rubric = (await currentRubric(db, s.id))!;
+    await db.insert(goldenRatings).values({
+      rubricId: rubric.id,
+      statementId: statement.id,
+      source: 'ai',
+      verdict: null,
+      evidence: '',
+      error: 'Grading failed.',
+      basis: { statementHash: '1b644decd12008e1f07dcb6df37d48e47863f8b2680c2778306b45276a74c9eb' },
+    });
+    const state = await goldenState(db, rubric.id, await statementsOf(db, rubric.id));
+    expect(state.verdicts[statement.id]).toBeNull();
+    expect(state.errors[statement.id]).toBeUndefined();
+    expect(state.sources[statement.id]).toBe('stale');
+  });
+
+  it('still shows Grading failed when that failure graded the current sentence', async () => {
+    const s = await makeSubmission(db);
+    await claimSeat(creator, s.id, 'rubric');
+    const saved = await saveStatements(creator, s.id, {
+      revision: 0,
+      upserts: [{ tag: 'Content - Exact', statement: 'The deck names the client.', notes: '', scope: 'output', inputFileIds: [], outputFile: null }],
+      deletes: [],
+    });
+    const statement = saved.statements[0]!;
+    const rubric = (await currentRubric(db, s.id))!;
+    await db.insert(goldenRatings).values({
+      rubricId: rubric.id,
+      statementId: statement.id,
+      source: 'ai',
+      verdict: null,
+      evidence: '',
+      error: 'Grading failed.',
+      basis: { statementHash: statementHash(statement) },
+    });
+    const state = await goldenState(db, rubric.id, await statementsOf(db, rubric.id));
+    expect(state.verdicts[statement.id]).toBeNull();
+    expect(state.errors[statement.id]).toBe('Grading failed.');
+    expect(state.sources[statement.id]).toBe('ai');
+  });
 });
 
 describe('rubric quota seats', () => {

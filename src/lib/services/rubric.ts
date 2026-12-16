@@ -208,6 +208,8 @@ export interface GoldenState {
  * outranks AI only when it has a real observation — import stubs do not —
  * and goes stale too once the wording differs from `basis.statementText`.
  * A later failed/cancelled autorate does not hide an earlier Yes/No.
+ * A failure counts only for the sentence it graded. Other wording stays blank
+ * (stale) until something grades the current text.
  */
 export async function goldenState(database: DbOrTx, rubricId: string, statements: RubricStatement[]): Promise<GoldenState> {
   const ratings = await database.select().from(goldenRatings).where(eq(goldenRatings.rubricId, rubricId)).orderBy(desc(goldenRatings.createdAt));
@@ -226,8 +228,10 @@ export async function goldenState(database: DbOrTx, rubricId: string, statements
       if ((r.basis as { statementHash?: string }).statementHash !== hash) return false;
       return r.verdict === true || r.verdict === false;
     });
-    const failedAi = own.find((r) => r.source === 'ai' && Boolean(r.error));
-    const staleAi = own.find((r) => r.source === 'ai' && !r.error && (r.basis as { statementHash?: string }).statementHash !== hash);
+    const ratingHash = (basis: unknown) => (basis as { statementHash?: string } | null)?.statementHash;
+    const failedAi = own.find((r) => r.source === 'ai' && Boolean(r.error) && ratingHash(r.basis) === hash);
+    const staleAi = own.find((r) => r.source === 'ai' && !r.error && ratingHash(r.basis) !== hash);
+    const staleFailure = own.find((r) => r.source === 'ai' && Boolean(r.error) && ratingHash(r.basis) !== hash);
     const humanNote = (human?.evidence || human?.reason || '').trim();
     const humanText = (human?.basis as { statementText?: string } | undefined)?.statementText;
     const staleHuman = Boolean(human && typeof humanText === 'string' && humanText.trim() !== statement.statement.trim());
@@ -253,7 +257,7 @@ export async function goldenState(database: DbOrTx, rubricId: string, statements
       sources[statement.id] = 'ai';
       continue;
     }
-    if (staleAi || staleHuman) sources[statement.id] = 'stale';
+    if (staleAi || staleHuman || staleFailure) sources[statement.id] = 'stale';
   }
   const gate = goldenGate({ answers: verdicts, errors, statementIds: statements.map((s) => s.id) });
   return { verdicts, evidence, errors, sources, audit, gate, ratings };

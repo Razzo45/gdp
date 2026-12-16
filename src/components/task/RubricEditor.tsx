@@ -10,7 +10,7 @@ import { discriminationOf, isSoftSeat, seatedStrengthOf } from '@/domain/discrim
 import { ACCEPTANCE, acceptanceSelected, AUTO_OUTPUT, applyInferredScope, TASK_BODY, taskBodySelected } from '@/domain/fileScope';
 import { jobProgressView } from '@/domain/freshness';
 import { MAX_ROUGH_CHARS, aliasTag, familyLabels, familyOfTag, familyWord, honorSeatedTag, isRubricTag, quotaCaption, quotaSpread, seatedFamily, seatLabel, seatsInDisplayOrder, tagStyleOf, tagsForStyle, withSeatLabels, type Family, type RubricTag, type TagStyle } from '@/domain/rubric';
-import { afterRubricSave, beginRubricSave, leftoverDirty, mergeRubricSaveDrafts, quietRubricConflict, type RubricSaveSource } from '@/domain/rubricSave';
+import { afterRubricSave, beginRubricSave, gradeMatchesStatement, leftoverDirty, mergeRubricSaveDrafts, mergeVisibleDrafts, quietRubricConflict, type RubricSaveSource } from '@/domain/rubricSave';
 import { applyClaimEdit, claimEditDraftPatch } from '@/domain/seatClaimEdit';
 import { PasteRubricModal } from './PasteRubricModal';
 import { formatWeight, normalisedWeights, scoreSeats } from '@/domain/weights';
@@ -86,11 +86,15 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
 
   useEffect(() => {
     if (!rubric) return;
-    if (dirty.size === 0 && deleted.size === 0 && (rubric.revision !== revision || rubric.statements.length !== drafts.length)) {
-      setDrafts(rubric.statements.map(toDraft));
-      setRevision(rubric.revision);
-      revisionRef.current = rubric.revision;
-    }
+    const serverDrafts = rubric.statements.map(toDraft);
+    if (rubric.revision === revisionRef.current && serverDrafts.length === draftsRef.current.length) return;
+    const keep = new Set<string>([...dirtyRef.current, ...deletedRef.current]);
+    const next = mergeVisibleDrafts(draftsRef.current, serverDrafts, keep);
+    draftsRef.current = next;
+    setDrafts(next);
+    setRevision(rubric.revision);
+    revisionRef.current = rubric.revision;
+    // Dirty seats stay local. A clean seat, including one just swapped, takes the server sentence.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rubric?.id, rubric?.revision, rubric?.statements.length]);
 
@@ -140,13 +144,15 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
           const serverById = new Map(server.map((s) => [s.id, toDraft(s)]));
           deletedRef.current = leftoverDirty(deletedRef.current, deletes);
           setDrafts((current) => {
-            // Prefer local rows for order/content, then merge: only echo server for seats that
-            // still match the PUT body. Mid-flight typing and other dirty seats stay local.
+            // A rejected save keeps the sentence that was just written. Other seats take the
+            // server list, so a swap is not stuck behind this conflict. Dirty seats stay local.
             const ordered = server.map((row) => current.find((d) => d.id === row.id) ?? toDraft(row));
-            const { drafts, caughtUpIds } = mergeRubricSaveDrafts(ordered, serverById, savedIds, sentById);
+            const { drafts, caughtUpIds } = mergeRubricSaveDrafts(ordered, serverById, savedIds, sentById, 'rejected');
             dirtyRef.current = leftoverDirty(dirtyRef.current, caughtUpIds);
-            draftsRef.current = drafts;
-            return drafts;
+            const protect = new Set<string>([...dirtyRef.current, ...deletedRef.current]);
+            const next = mergeVisibleDrafts(drafts, server.map(toDraft), protect);
+            draftsRef.current = next;
+            return next;
           });
           setDirty(dirtyRef.current);
           setDeleted(deletedRef.current);
@@ -216,11 +222,26 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
     schedule();
   };
 
-  async function run(label: string, path: string, body: Record<string, unknown>, okMessage: string) {
+  function showSavedStatements(statements: RubricStatement[], nextRevision: number, replaceId?: string) {
+    const keep = new Set<string>([...dirtyRef.current, ...deletedRef.current]);
+    if (replaceId) keep.delete(replaceId);
+    const next = mergeVisibleDrafts(draftsRef.current, statements.map(toDraft), keep);
+    draftsRef.current = next;
+    setDrafts(next);
+    if (replaceId) {
+      dirtyRef.current = leftoverDirty(dirtyRef.current, [replaceId]);
+      setDirty(new Set(dirtyRef.current));
+    }
+    revisionRef.current = nextRevision;
+    setRevision(nextRevision);
+  }
+
+  async function run(label: string, path: string, body: Record<string, unknown>, okMessage: string, replaceId?: string) {
     setBusy(label);
     try {
       const nextRevision = await saveRef.current('action');
-      await api(path, { body: typeof body.revision === 'number' && typeof nextRevision === 'number' ? { ...body, revision: nextRevision } : body });
+      const result = await api<{ revision?: number; statements?: RubricStatement[] }>(path, { body: typeof body.revision === 'number' && typeof nextRevision === 'number' ? { ...body, revision: nextRevision } : body });
+      if (Array.isArray(result.statements) && typeof result.revision === 'number') showSavedStatements(result.statements, result.revision, replaceId);
       notify(okMessage);
       await refresh();
     } catch (error) {
@@ -274,7 +295,7 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
   }
 
   async function swapFromBank(rowId: string, candidate: BankCandidate) {
-    await run('keep', `/api/submissions/${view.submission.id}/rubric/replacement`, { action: 'keep', statementId: rowId, claimKey: candidate.claimKey, revision }, 'Seat swapped. Golden autorate is stale.');
+    await run('keep', `/api/submissions/${view.submission.id}/rubric/replacement`, { action: 'keep', statementId: rowId, claimKey: candidate.claimKey, revision }, 'Seat swapped. Golden autorate is stale.', rowId);
     setBankFocus(null);
     setSwapPick(null);
   }
@@ -286,7 +307,7 @@ export function RubricEditor({ view, refresh, notify }: PanelProps) {
   async function keepProposal() {
     if (!proposal) return;
     if (proposal.kind === 'swap' && proposal.claimKey) {
-      await run('keep', `/api/submissions/${view.submission.id}/rubric/replacement`, { action: 'keep', statementId: proposal.statementId, claimKey: proposal.claimKey, revision }, 'Replacement kept. Golden autorate is stale.');
+      await run('keep', `/api/submissions/${view.submission.id}/rubric/replacement`, { action: 'keep', statementId: proposal.statementId, claimKey: proposal.claimKey, revision }, 'Replacement kept. Golden autorate is stale.', proposal.statementId);
     } else {
       const current = draftsRef.current.find((row) => row.id === proposal.statementId);
       if (!current) {
@@ -731,10 +752,12 @@ function StatementGroups(props: {
 
 function SeatRow({ n, pad, d, style, view, editable, golden, editing, proposal, busy, notify, refresh, softIds, weightById, scopeReviewIds, onScopeNeedsReview, onScopeReviewed, onEdit, onUpdate, onRewrite, onSwap, onReassess, onKeep, onDiscard, onDelete, onApplySwap, swapPick }: { n: number; pad: number; d: Draft } & Omit<Parameters<typeof StatementGroups>[0], 'groups' | 'drafts' | 'headings'>) {
   const lint = lintOf(d, view.rubric);
-  const verdict = golden?.verdicts[d.id];
-  const source = golden?.sources[d.id];
-  const audit = golden?.audit[d.id];
-  const error = golden?.errors[d.id] ? withSeatLabels(golden.errors[d.id]!, new Map([[d.id, n]])) : undefined;
+  const savedText = view.rubric?.statements.find((row) => row.id === d.id)?.statement;
+  const gradeForThisText = gradeMatchesStatement(savedText, d.statement);
+  const verdict = gradeForThisText ? golden?.verdicts[d.id] : null;
+  const source = gradeForThisText ? golden?.sources[d.id] : undefined;
+  const audit = gradeForThisText ? golden?.audit[d.id] : undefined;
+  const error = gradeForThisText && golden?.errors[d.id] ? withSeatLabels(golden.errors[d.id]!, new Map([[d.id, n]])) : undefined;
   const open = editing === d.id;
   const mine = proposal?.statementId === d.id;
   const weight = weightById.get(d.id);
