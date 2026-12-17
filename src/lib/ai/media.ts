@@ -98,10 +98,12 @@ const MAX_TEXT_CHARS = 40_000;
 /** Soft cap on total unpacked archive payload. No per-entry count limit — site zips often put HTML/JS after dozens of assets alphabetically. */
 const MAX_ARCHIVE_BYTES = 300 * 1024 * 1024;
 /**
- * Soft cap on UTF-8 source chars dumped into one grade prompt from a site zip.
- * Full HTML/CSS/JS used to be split past the 12k send clip with no total budget;
- * a fat web zip then blew past Gemini's ~1M input-token limit (~2.4M tokens seen).
- * Screenshots and FILE FACTS still attach; oversized source is truncated or skipped.
+ * Soft cap on UTF-8 source chars copied into one grade prompt from a site zip.
+ * Full HTML/CSS/JS in the prompt blew past Gemini's ~1M input-token limit
+ * (~2.4M tokens seen). A member that does not fit is uploaded whole as
+ * text/plain — never text/html, which makes Gemini report "truncated HTML" —
+ * and the prompt only points at that file. Screenshots and images stay on the
+ * existing URI path.
  */
 export const MAX_ARCHIVE_TEXT_CHARS = 280_000;
 /** Per archive member. */
@@ -184,7 +186,7 @@ export async function prepareFile(
   role: string,
   depth = 0,
   siblings: { name: string; bytes: Uint8Array }[] = [],
-  opts?: { stage?: boolean; textLimit?: number },
+  opts?: { stage?: boolean; textLimit?: number; stageSourceOverflow?: boolean },
 ): Promise<PreparedFile> {
   const digest = sha256(file.bytes);
   const mime = normaliseMime(file.name, file.mime, file.bytes);
@@ -192,6 +194,7 @@ export async function prepareFile(
   const base = { id: file.id, name: file.name, sha256: digest, bytes: file.bytes.byteLength };
   const stage = opts?.stage;
   const textLimit = opts?.textLimit;
+  const stageSourceOverflow = opts?.stageSourceOverflow === true;
 
   if (file.bytes.byteLength === 0) {
     return { ...base, delivery: 'unsupported', parts: [`${label}\nNOT ATTACHED: the file is empty.`] };
@@ -245,45 +248,32 @@ export async function prepareFile(
         elided.elidedCount > 0
           ? ` Elided ${elided.elidedCount} data: URI payload(s) from source text so base64 cannot blow the model token limit; audio/image payloads are attached as separate media parts when possible.`
           : '';
+      const embedParts = await embeddedDataUriParts(elided.embeds, file.name, label, stage);
+      // Archive members that do not fit the prompt budget are a text/plain file.
+      // A text/html URI or inline HTML part is not prompt text and makes Gemini
+      // report "truncated HTML" / "styles.css was not attached".
+      if (stageSourceOverflow && source.length > budget) {
+        const attached = await completeSourceMediaPart(file, source, label);
+        const note = completeSourceNote(file.name, source.length, raw.length, elideNote);
+        if (html) {
+          const render = await htmlRenderAttachment(file, digest, siblings, label, stage);
+          return {
+            ...base,
+            delivery: 'native',
+            parts: [`${label}\n${facts}\nHTML ${note}\n${render.note}`, attached, ...embedParts, ...render.parts],
+          };
+        }
+        return { ...base, delivery: 'native', parts: [`${label}\n${facts}\n${note}`, attached, ...embedParts] };
+      }
       const clipNote = clipped
         ? `Source truncated at ${limited} of ${source.length} chars for the grade prompt (original file ${raw.length} chars). Prefer screenshots and FILE FACTS for visual claims. Do not invent that this file was not attached.${elideNote}`
         : `Source follows (${source.length} chars${elided.elidedCount ? ` after eliding ${elided.elidedCount} data: URI payload(s)` : ''} from ${raw.length} char file), split across parts so the 12k send clip cannot cut it. Do not say this file was truncated or not attached.${elideNote}`;
-      const embedParts = await embeddedDataUriParts(elided.embeds, file.name, label, stage);
       if (html) {
-        const shots = await htmlScreenshots(file, digest, siblings).catch(() => []);
-        const shotParts = await Promise.all(
-          shots.map((shot) =>
-            mediaPart({
-              bytes: shot.bytes,
-              mime: shot.mime,
-              sha256: sha256(shot.bytes),
-              name: `${file.name.replace(/\.[a-z0-9]+$/i, '')}-${shot.view}.jpg`,
-              label: `${label} — ${shot.view === 'desktop' ? `desktop screenshot, ${DESKTOP.width}px wide` : `phone screenshot, ${MOBILE.width}px wide`}`,
-              stage,
-            }),
-          ),
-        );
-        const renderNote = htmlVisualJudgeNote({
-          hasScreenshots: shots.length > 0,
-          views: shots.length
-            ? shots
-                .map((shot) =>
-                  shot.view === 'desktop'
-                    ? `desktop ${DESKTOP.width}px wide, full page up to ${MAX_PAGE_HEIGHT}px tall`
-                    : `phone ${MOBILE.width}px wide, first screen`,
-                )
-                .join('; ')
-            : undefined,
-        });
+        const render = await htmlRenderAttachment(file, digest, siblings, label, stage);
         return {
           ...base,
           delivery: 'native',
-          parts: [
-            `${label}\n${facts}\nHTML ${clipNote}\n${renderNote}`,
-            ...sourceFileParts(file.name, text),
-            ...embedParts,
-            ...shotParts,
-          ],
+          parts: [`${label}\n${facts}\nHTML ${clipNote}\n${render.note}`, ...sourceFileParts(file.name, text), ...embedParts, ...render.parts],
         };
       }
       if (text.length > SEND_TEXT_CHARS || clipped || embedParts.length > 0) {
@@ -404,6 +394,41 @@ const RENDER_TOOL = 'libreoffice-pdf-v1';
 const HTML_SHOT_TOOL = 'chromium-shot-v1';
 
 /** Desktop and phone screenshots of an HTML deliverable, taken at most once per content (page plus archive siblings). */
+async function htmlRenderAttachment(
+  file: SourceFile,
+  digest: string,
+  siblings: { name: string; bytes: Uint8Array }[],
+  label: string,
+  stage: boolean | undefined,
+): Promise<{ note: string; parts: MediaPart[] }> {
+  const shots = await htmlScreenshots(file, digest, siblings).catch(() => []);
+  const parts = await Promise.all(
+    shots.map((shot) =>
+      mediaPart({
+        bytes: shot.bytes,
+        mime: shot.mime,
+        sha256: sha256(shot.bytes),
+        name: `${file.name.replace(/\.[a-z0-9]+$/i, '')}-${shot.view}.jpg`,
+        label: `${label} — ${shot.view === 'desktop' ? `desktop screenshot, ${DESKTOP.width}px wide` : `phone screenshot, ${MOBILE.width}px wide`}`,
+        stage,
+      }),
+    ),
+  );
+  const note = htmlVisualJudgeNote({
+    hasScreenshots: shots.length > 0,
+    views: shots.length
+      ? shots
+          .map((shot) =>
+            shot.view === 'desktop'
+              ? `desktop ${DESKTOP.width}px wide, full page up to ${MAX_PAGE_HEIGHT}px tall`
+              : `phone ${MOBILE.width}px wide, first screen`,
+          )
+          .join('; ')
+      : undefined,
+  });
+  return { note, parts };
+}
+
 async function htmlScreenshots(file: SourceFile, digest: string, siblings: { name: string; bytes: Uint8Array }[]): Promise<HtmlShot[]> {
   const key = siblings.length ? sha256([digest, ...siblings.map((row) => `${row.name}:${sha256(row.bytes)}`).sort()].join('\n')) : digest;
   const database = db();
@@ -550,7 +575,6 @@ function archiveMemberKind(name: string): 'html' | 'css' | 'script' | 'json' | '
   const base = name.split('/').pop() ?? name;
   if (/(^|\/)(node_modules|bower_components|\.git)(\/|$)/i.test(name)) return 'skip';
   if (/\.(map|lock)$/i.test(base) || /(^|\/)(package-lock|yarn\.lock|pnpm-lock|composer\.lock)(\.|$)/i.test(base)) return 'skip';
-  if (/\.min\.(js|css|mjs|cjs)$/i.test(base)) return 'skip';
   if (/\.html?$/i.test(base)) return 'html';
   if (/\.css$/i.test(base)) return 'css';
   if (/\.(js|mjs|cjs|jsx|ts|tsx)$/i.test(base)) return 'script';
@@ -607,7 +631,7 @@ async function prepareArchive(file: SourceFile, role: string, label: string, bas
     .map((e) => `  - ${e.name}`)
     .join('\n');
   const parts: (string | MediaPart)[] = [
-    `${label}\n${describeFileFacts({ name: file.name, mime: file.mime, size: file.bytes.byteLength })}\nARCHIVE with ${entries.length} file(s):\n${listing || '  (empty)'}\nSource text in this grade prompt is capped at ${MAX_ARCHIVE_TEXT_CHARS} chars so the request fits the model. Screenshots and FILE FACTS still attach.`,
+    `${label}\n${describeFileFacts({ name: file.name, mime: file.mime, size: file.bytes.byteLength })}\nARCHIVE with ${entries.length} file(s):\n${listing || '  (empty)'}\nSource text copied into this grade prompt is capped at ${MAX_ARCHIVE_TEXT_CHARS} chars so the request fits the model. A larger HTML, CSS, or JS file is attached whole as a text file; read that file for every character. Screenshots and FILE FACTS still attach.`,
   ];
   let budget = MAX_ARCHIVE_BYTES;
   let textBudget = MAX_ARCHIVE_TEXT_CHARS;
@@ -615,7 +639,7 @@ async function prepareArchive(file: SourceFile, role: string, label: string, bas
   for (const entry of entries) {
     const kind = archiveMemberKind(entry.name);
     if (kind === 'skip') {
-      parts.push(`${entry.name}: NOT ATTACHED, node_modules / minified / lockfile / map skipped to keep the grade prompt under the model token limit.`);
+      parts.push(`${entry.name}: NOT ATTACHED, node_modules / lockfile / map skipped to keep the grade prompt under the model token limit.`);
       continue;
     }
     const bytes = new Uint8Array(await entry.async('uint8array'));
@@ -628,28 +652,25 @@ async function prepareArchive(file: SourceFile, role: string, label: string, bas
   }
   const stage = archiveMembersStayStaged(file.bytes.byteLength);
   for (const entry of loaded) {
-    if (isArchiveTextKind(entry.kind) && textBudget <= 0 && entry.kind !== 'html') {
-      parts.push(
-        `${entry.name}: NOT ATTACHED, archive source-text budget exhausted (${MAX_ARCHIVE_TEXT_CHARS} chars). Prefer screenshots and FILE FACTS; do not invent that the archive lacked this path.`,
-      );
-      continue;
-    }
     const siblings = entry.kind === 'html' ? loaded.filter((row) => row !== entry) : [];
-    const memberLimit = isArchiveTextKind(entry.kind)
-      ? Math.min(MAX_ARCHIVE_MEMBER_TEXT_CHARS, Math.max(0, textBudget))
-      : undefined;
+    const textKind = isArchiveTextKind(entry.kind);
+    let memberLimit: number | undefined;
+    let stageSourceOverflow = false;
+    if (textKind) {
+      const decoded = Buffer.from(entry.bytes).toString('utf8');
+      const measured = entry.kind === 'html' || entry.kind === 'css' ? elideDataUris(decoded).text : decoded;
+      memberLimit = Math.min(MAX_ARCHIVE_MEMBER_TEXT_CHARS, Math.max(0, textBudget));
+      const fitsInline = measured.length > 0 && measured.length <= memberLimit;
+      stageSourceOverflow = measured.length > memberLimit;
+      if (fitsInline) textBudget -= measured.length;
+    }
     const inner = await prepareFile(
       { id: `${file.id}/${entry.name}`, name: entry.name, mime: '', bytes: entry.bytes },
       `${role} (inside ${file.name})`,
       1,
       siblings,
-      { stage, textLimit: memberLimit },
+      { stage, textLimit: textKind ? (stageSourceOverflow ? 0 : memberLimit) : undefined, stageSourceOverflow },
     );
-    if (isArchiveTextKind(entry.kind)) {
-      const decoded = Buffer.from(entry.bytes).toString('utf8').length;
-      const charged = Math.min(decoded, memberLimit ?? decoded);
-      textBudget = Math.max(0, textBudget - charged);
-    }
     parts.push(...inner.parts);
   }
   return { ...base, delivery: 'archive', parts };
@@ -738,6 +759,24 @@ async function embeddedDataUriParts(
     );
   }
   return parts;
+}
+
+/** Whole source as a plain-text file. The display name is forced to .txt so Gemini does not type it as HTML. */
+async function completeSourceMediaPart(file: SourceFile, source: string, label: string): Promise<MediaPart> {
+  const bytes = Buffer.from(source, 'utf8');
+  return mediaPart({
+    bytes,
+    mime: 'text/plain',
+    sha256: sha256(bytes),
+    name: file.name,
+    label: `${label} — complete source as text (${source.length} chars)`,
+    stage: true,
+  });
+}
+
+function completeSourceNote(name: string, chars: number, rawChars: number, elideNote: string): string {
+  const size = chars === rawChars ? `${chars} characters` : `${chars} characters of source after eliding data: URI payloads from a ${rawChars} character file`;
+  return `${name}: COMPLETE SOURCE is the attached text file (${size}). Read every character of that file. It is the full source of ${name}, not an HTML render and not an excerpt. Do not say this file was truncated or not attached.${elideNote}`;
 }
 
 /** One prompt string per slice, each ≤ SEND_TEXT_CHARS, so tightenSendParts cannot drop the tail. */

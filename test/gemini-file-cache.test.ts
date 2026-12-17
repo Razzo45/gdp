@@ -34,4 +34,11 @@ describe('cached Gemini file handle', () => {
     expect(stagedUploadName('maya.png', 'video/mp4')).toBe('maya.mp4');
     expect(stagedUploadName('clip.mp4', 'video/mp4')).toBe('clip.mp4');
   });
+
+  it('names HTML and JS source uploads .txt so Gemini does not store them as HTML', () => {
+    expect(stagedUploadName('index.html', 'text/plain')).toBe('index.txt');
+    expect(stagedUploadName('js/vendor/three.min.js', 'text/plain')).toBe('js/vendor/three.min.txt');
+    expect(stagedAttachMime('text/plain', 'text/html')).toEqual({ mime: 'text/plain', drop: true });
+    expect(stagedAttachMime('text/plain', 'text/plain')).toEqual({ mime: 'text/plain', drop: false });
+  });
 });

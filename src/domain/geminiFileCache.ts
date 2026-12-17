@@ -16,6 +16,7 @@ const UPLOAD_EXT: Record<string, string> = {
   'image/gif': 'gif',
   'image/heic': 'heic',
   'application/pdf': 'pdf',
+  'text/plain': 'txt',
 };
 
 function cleanMime(mime: string): string {

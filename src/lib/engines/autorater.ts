@@ -192,8 +192,10 @@ Rules:
 - A file marked NOT ATTACHED cannot support a Yes on a statement that depends on
   that file; answer No and say why.
 - Source files may arrive as several "part N/M" text blocks; together they are the
-  whole file. Do not say a listed CONSIDERED OUTPUT was truncated or not attached
-  unless a NOT ATTACHED line names that file.
+  whole file. A text file attached for an HTML, CSS, or JS member is that member's
+  complete source. Read every character of it. Do not describe that file as truncated
+  HTML or as not attached. Do not say a listed CONSIDERED OUTPUT was truncated or not
+  attached unless a NOT ATTACHED line names that file.
 - FILE FACTS are authoritative for file size, slide/page counts, packaged aspect, fonts,
   font / text sizes in pt (Font sizes used… / Text sizes used… / size samples),
   embedded-media presence, embedded-picture stretch or squash (Pictures lines), duration, codec, channel layout, loudness, peak/RMS

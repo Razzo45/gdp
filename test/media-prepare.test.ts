@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
-import { SEND_TEXT_CHARS, tightenSendParts } from '@/lib/ai/gemini';
+import { SEND_TEXT_CHARS, tightenSendParts, type MediaPart } from '@/lib/ai/gemini';
 import { officeEmbeddedImages } from '@/lib/ai/office';
 import {
   MAX_ARCHIVE_TEXT_CHARS,
@@ -11,16 +11,31 @@ import {
   sniffMime,
 } from '@/lib/ai/media';
 
+const stagedPlain = vi.hoisted(() => ({
+  files: [] as { name: string; mime: string; text: string }[],
+}));
+
 vi.mock('@/lib/ai/gemini', async (importOriginal) => {
   const real = await importOriginal<typeof import('@/lib/ai/gemini')>();
   return {
     ...real,
     mediaPart: async (input: { bytes?: Uint8Array; mime: string; sha256: string; name: string; label: string; stage?: boolean }) => {
-      if (input.stage) return { kind: 'uri' as const, mime: input.mime, data: `files/${input.sha256}`, label: input.label };
+      if (input.stage) {
+        if (input.mime === 'text/plain' && input.bytes) {
+          stagedPlain.files.push({ name: input.name, mime: input.mime, text: Buffer.from(input.bytes).toString('utf8') });
+        }
+        return { kind: 'uri' as const, mime: input.mime, data: `files/${input.sha256}`, label: input.label };
+      }
       return real.mediaPart(input);
     },
   };
 });
+
+function gradeText(parts: (string | MediaPart)[]): string {
+  return tightenSendParts(parts)
+    .filter((part): part is string => typeof part === 'string')
+    .join('\n');
+}
 
 describe('prepareFile edge cases', () => {
   it('refuses an empty file instead of sending it as evidence', async () => {
@@ -130,9 +145,10 @@ describe('prepareFile edge cases', () => {
 
   it('opens a site zip and attaches the CSS and JS inside so the grader can read them', async () => {
     const zip = new JSZip();
-    zip.file('index.html', '<!DOCTYPE html><html><link rel="stylesheet" href="css/style.css"><script src="app.js"></script></html>');
+    zip.file('index.html', '<!DOCTYPE html><html><link rel="stylesheet" href="css/style.css"><script src="app.js"></script><script src="js/vendor/lib.min.js"></script></html>');
     zip.file('css/style.css', '@media (min-width: 769px) { main { padding: 32px; } }');
     zip.file('app.js', 'document.body.dataset.ready = "1";');
+    zip.file('js/vendor/lib.min.js', 'window.__smallMin = "kept";');
     zip.file('fonts/JakartaSans.woff2', new Uint8Array([0x77, 0x4f, 0x46, 0x32, 1, 2, 3, 4]));
     const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
     const prepared = await prepareFile({ id: 'z', name: 'site.zip', mime: 'application/x-zip-compressed', bytes }, 'CONSIDERED OUTPUT');
@@ -140,6 +156,8 @@ describe('prepareFile edge cases', () => {
     expect(prepared.delivery).toBe('archive');
     expect(text).toContain('@media (min-width: 769px)');
     expect(text).toContain('document.body.dataset.ready');
+    expect(text).toContain('window.__smallMin = "kept"');
+    expect(text).not.toMatch(/lib\.min\.js[\s\S]{0,240}NOT ATTACHED/);
     expect(tightenSendParts(prepared.parts).filter((part): part is string => typeof part === 'string').join('\n')).toContain('@media (min-width: 769px)');
     expect(text).toContain('JakartaSans.woff2');
     expect(text).not.toMatch(/style\.css[\s\S]{0,200}NOT ATTACHED/);
@@ -170,6 +188,7 @@ describe('prepareFile edge cases', () => {
   });
 
   it('caps source text from a fat site zip so the grade prompt stays under the model token limit', async () => {
+    stagedPlain.files = [];
     const zip = new JSZip();
     zip.file('index.html', '<!DOCTYPE html><html><body data-site="fat"></body></html>');
     zip.file('styles.css', 'body{margin:0}');
@@ -185,10 +204,74 @@ describe('prepareFile edge cases', () => {
     expect(text).toContain('data-site="fat"');
     expect(text).toContain('body{margin:0}');
     expect(text).toMatch(/node_modules\/lodash\/lodash\.min\.js: NOT ATTACHED/);
-    expect(text).toMatch(/source text in this grade prompt is capped/i);
-    expect(text).toMatch(/archive source-text budget exhausted|Source truncated at/);
+    expect(text).toMatch(/copied into this grade prompt is capped/i);
+    expect(text).not.toMatch(/Source truncated at/);
+    expect(text).not.toMatch(/archive source-text budget exhausted/);
+    expect(text).not.toContain('window.__fat');
+    expect(text).not.toContain('x'.repeat(80));
+    const app = `window.__fat=${JSON.stringify('x'.repeat(120_000))};`;
+    const charts = `window.__charts=${JSON.stringify('y'.repeat(120_000))};`;
+    const extra = `window.__extra=${JSON.stringify('z'.repeat(120_000))};`;
+    expect(stagedPlain.files.find((file) => file.name === 'js/app.bundle.js')?.text).toBe(app);
+    expect(stagedPlain.files.find((file) => file.name === 'js/charts.bundle.js')?.text).toBe(charts);
+    expect(stagedPlain.files.find((file) => file.name === 'js/extra.bundle.js')?.text).toBe(extra);
+    expect(stagedPlain.files.some((file) => file.name.includes('node_modules'))).toBe(false);
+    expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/html')).toBe(false);
+    expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/plain' && part.kind === 'uri')).toBe(true);
     // Joined prompt strings stay well under Gemini's ~1M-token input ceiling.
-    expect(text.length).toBeLessThan(MAX_ARCHIVE_TEXT_CHARS * 2);
+    expect(text.length).toBeLessThan(MAX_ARCHIVE_TEXT_CHARS);
+  });
+
+  it('stages an HTML member past 40,000 characters as a complete text file', async () => {
+    stagedPlain.files = [];
+    const marker = 'TAIL-MARKER-PAST-40K';
+    const html = `<!DOCTYPE html><html><body>${'<p>block</p>'.repeat(6_000)}<span>${marker}</span></body></html>`;
+    expect(html.length).toBeGreaterThan(40_000);
+    expect(html.length).toBeLessThan(MAX_ARCHIVE_TEXT_CHARS);
+    const zip = new JSZip();
+    zip.file('index.html', html);
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    const prepared = await prepareFile({ id: 'z', name: 'page.zip', mime: 'application/zip', bytes }, 'CONSIDERED OUTPUT');
+    const text = gradeText(prepared.parts);
+    const staged = stagedPlain.files.find((file) => file.name === 'index.html');
+    expect(prepared.delivery).toBe('archive');
+    expect(staged?.mime).toBe('text/plain');
+    expect(staged?.text).toBe(html);
+    expect(staged?.text).toContain(marker);
+    expect(text).not.toContain(marker);
+    expect(text).not.toContain('<p>block</p>');
+    expect(text).not.toMatch(/Source truncated at/);
+    expect(text).not.toMatch(/index\.html[\s\S]{0,240}NOT ATTACHED/);
+    expect(text).toMatch(/COMPLETE SOURCE/);
+    expect(text.length).toBeLessThan(html.length);
+    const media = prepared.parts.filter((part) => typeof part !== 'string');
+    expect(media.some((part) => part.mime === 'text/html')).toBe(false);
+    expect(media.some((part) => part.mime === 'text/plain' && part.kind === 'uri')).toBe(true);
+    expect(tightenSendParts(prepared.parts).some((part) => typeof part !== 'string' && part.mime === 'text/plain' && part.kind === 'uri')).toBe(true);
+  });
+
+  it('stages a minified library past 40,000 characters instead of skipping it', async () => {
+    stagedPlain.files = [];
+    const marker = 'MINJS-TAIL-MARKER';
+    const library = `/* three.js r158 */\n${'var x=1;'.repeat(8_000)}\n${marker}\n`;
+    expect(library.length).toBeGreaterThan(40_000);
+    const html = '<!DOCTYPE html><html><body><script src="js/vendor/three.min.js"></script></body></html>';
+    const zip = new JSZip();
+    zip.file('index.html', html);
+    zip.file('js/vendor/three.min.js', library);
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    const prepared = await prepareFile({ id: 'z', name: 'scene.zip', mime: 'application/zip', bytes }, 'CONSIDERED OUTPUT');
+    const text = gradeText(prepared.parts);
+    const staged = stagedPlain.files.find((file) => file.name === 'js/vendor/three.min.js');
+    expect(prepared.delivery).toBe('archive');
+    expect(text).toContain('<script src="js/vendor/three.min.js"></script>');
+    expect(text).not.toContain(marker);
+    expect(text).not.toMatch(/three\.min\.js[\s\S]{0,240}NOT ATTACHED/);
+    expect(text).not.toMatch(/Source truncated at/);
+    expect(staged?.mime).toBe('text/plain');
+    expect(staged?.text).toBe(library);
+    expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/html')).toBe(false);
+    expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/plain' && part.kind === 'uri')).toBe(true);
   });
 
   it('still keeps a CSS marker when the stylesheet is under the archive member cap', async () => {

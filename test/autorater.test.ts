@@ -11,6 +11,11 @@ describe('autorater policy', () => {
     expect(AUTORATE_THINKING_LEVEL).toBe('LOW');
   });
 
+  it('treats an attached text file as the complete HTML, CSS, or JS source', () => {
+    expect(AUTORATER_SYSTEM).toMatch(/text file attached for an HTML, CSS, or JS member is that member's\s+complete source/);
+    expect(AUTORATER_SYSTEM).toMatch(/Do not describe that file as truncated\s+HTML/);
+  });
+
   it('does not treat an unverified or close-enough claim as Yes', () => {
     expect(AUTORATER_SYSTEM).toMatch(/unverified|cannot verify/i);
     expect(AUTORATER_SYSTEM).toMatch(/close-enough|probable Yes is a No|paraphrase is a No/i);
