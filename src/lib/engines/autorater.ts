@@ -193,7 +193,11 @@ Rules:
   that file; answer No and say why.
 - Source files may arrive as several "part N/M" text blocks; together they are the
   whole file. A text file attached for an HTML, CSS, or JS member is that member's
-  complete source. Read every character of it. Do not describe that file as truncated
+  complete source. Read every character of it. If that file's note says long lines
+  were wrapped, those added newlines are not in the original source: omit them
+  when you quote. When a statement asks for the characters that follow an exact
+  string, copy those characters from the file. Do not finish an identifier or a
+  function name from memory. Do not describe that file as truncated
   HTML or as not attached. Do not say a listed CONSIDERED OUTPUT was truncated or not
   attached unless a NOT ATTACHED line names that file.
 - FILE FACTS are authoritative for file size, slide/page counts, packaged aspect, fonts,
@@ -554,6 +558,18 @@ export async function defectInventory(input: Pick<GradeInput, 'outputs' | 'input
   return [INVENTORY_UNAVAILABLE];
 }
 
+const CHARACTER_QUOTE = /quote the \d+ characters that immediately follow/i;
+
+const CharacterQuotes = z.object({
+  quotes: z.array(z.object({ id: z.string(), characters: z.string() })).min(1),
+});
+
+/** A long rubric prompt makes the model finish minified identifiers. Copying is a separate call on the same attachments. */
+const CHARACTER_QUOTE_SYSTEM = `Copy characters from the attached source files. Do not complete code from memory.
+If a file note says long lines were wrapped with newlines, those added newlines are not in the original file: omit them from the copy.
+Return JSON only: { "quotes": [ { "id": "<seat id>", "characters": "<exact characters>" } ] }.
+The characters value is only the copied characters, with no sentence around them.`;
+
 export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
   const model = input.model ?? env().GEMINI_MODEL;
   const batchSize = input.batchSize ?? env().AUTORATE_BATCH_SIZE;
@@ -608,6 +624,41 @@ export async function gradeStatements(input: GradeInput): Promise<GradeResult> {
     const parts = gradeCallParts(files, input.taskContext, scoped, entry.allOutputs, entry.briefs, batch);
     const wanted = new Set(batch.map((s) => s.id));
     const temperature = input.temperature ?? strictnessTemperature(strictness);
+    if (batch.every((statement) => CHARACTER_QUOTE.test(statement.statement))) {
+      try {
+        const copied = await generateJson({
+          model,
+          system: CHARACTER_QUOTE_SYSTEM,
+          parts,
+          schema: CharacterQuotes,
+          temperature,
+          maxOutputTokens: AUTORATE_OUTPUT_TOKENS,
+          thinkingLevel: 'LOW',
+        });
+        record(result, copied);
+        for (const quote of copied.value.quotes) {
+          const statement = matchStatement(batch, quote.id);
+          if (!statement || !wanted.has(statement.id)) continue;
+          const characters = quote.characters.trim();
+          result.answers[statement.id] = characters.length > 0 && characters !== 'NOT_FOUND';
+          result.evidence[statement.id] = characters === 'NOT_FOUND' || !characters
+            ? 'The requested characters were not found in the attached source.'
+            : `The characters immediately following the requested text are "${characters}".`;
+          wanted.delete(statement.id);
+        }
+        if (wanted.size === 0) {
+          await input.onBatch?.(result);
+          return;
+        }
+      } catch (error) {
+        const message = error instanceof GeminiError ? error.message : 'Grading failed.';
+        if (error instanceof GeminiError && (error.kind === 'rate_limit' || error.kind === 'storage_full' || error.kind === 'auth' || error.kind === 'not_configured' || error.kind === 'too_large')) {
+          for (const id of wanted) result.errors[id] = message;
+          await input.onBatch?.(result);
+          return;
+        }
+      }
+    }
     try {
       const response = await generateJson({ model, system, parts, schema: Verdicts, temperature, maxOutputTokens: AUTORATE_OUTPUT_TOKENS, thinkingLevel: gradeThinkingLevel(files) });
       record(result, response);

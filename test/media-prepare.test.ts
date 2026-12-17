@@ -212,9 +212,10 @@ describe('prepareFile edge cases', () => {
     const app = `window.__fat=${JSON.stringify('x'.repeat(120_000))};`;
     const charts = `window.__charts=${JSON.stringify('y'.repeat(120_000))};`;
     const extra = `window.__extra=${JSON.stringify('z'.repeat(120_000))};`;
-    expect(stagedPlain.files.find((file) => file.name === 'js/app.bundle.js')?.text).toBe(app);
-    expect(stagedPlain.files.find((file) => file.name === 'js/charts.bundle.js')?.text).toBe(charts);
-    expect(stagedPlain.files.find((file) => file.name === 'js/extra.bundle.js')?.text).toBe(extra);
+    expect(stagedPlain.files.find((file) => file.name === 'js/app.bundle.js')?.text.replace(/\n/g, '')).toBe(app);
+    expect(stagedPlain.files.find((file) => file.name === 'js/charts.bundle.js')?.text.replace(/\n/g, '')).toBe(charts);
+    expect(stagedPlain.files.find((file) => file.name === 'js/extra.bundle.js')?.text.replace(/\n/g, '')).toBe(extra);
+    expect(stagedPlain.files.filter((file) => file.name.startsWith('js/')).every((file) => file.text.split('\n').every((line) => line.length <= 2_000))).toBe(true);
     expect(stagedPlain.files.some((file) => file.name.includes('node_modules'))).toBe(false);
     expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/html')).toBe(false);
     expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/plain' && part.kind === 'uri')).toBe(true);
@@ -225,7 +226,7 @@ describe('prepareFile edge cases', () => {
   it('stages an HTML member past 40,000 characters as a complete text file', async () => {
     stagedPlain.files = [];
     const marker = 'TAIL-MARKER-PAST-40K';
-    const html = `<!DOCTYPE html><html><body>${'<p>block</p>'.repeat(6_000)}<span>${marker}</span></body></html>`;
+    const html = `<!DOCTYPE html><html><body>\n${'<p>block</p>\n'.repeat(6_000)}<span>${marker}</span>\n</body></html>`;
     expect(html.length).toBeGreaterThan(40_000);
     expect(html.length).toBeLessThan(MAX_ARCHIVE_TEXT_CHARS);
     const zip = new JSZip();
@@ -269,7 +270,10 @@ describe('prepareFile edge cases', () => {
     expect(text).not.toMatch(/three\.min\.js[\s\S]{0,240}NOT ATTACHED/);
     expect(text).not.toMatch(/Source truncated at/);
     expect(staged?.mime).toBe('text/plain');
-    expect(staged?.text).toBe(library);
+    expect(staged?.text.replace(/\n/g, '')).toBe(library.replace(/\n/g, ''));
+    expect(staged?.text.split('\n').every((line) => line.length <= 2_000)).toBe(true);
+    expect(staged?.text).toContain(marker);
+    expect(text).toMatch(/added newlines are not in the original/i);
     expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/html')).toBe(false);
     expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/plain' && part.kind === 'uri')).toBe(true);
   });

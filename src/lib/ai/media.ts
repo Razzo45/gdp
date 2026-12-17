@@ -100,14 +100,22 @@ const MAX_ARCHIVE_BYTES = 300 * 1024 * 1024;
 /**
  * Soft cap on UTF-8 source chars copied into one grade prompt from a site zip.
  * Full HTML/CSS/JS in the prompt blew past Gemini's ~1M input-token limit
- * (~2.4M tokens seen). A member that does not fit is uploaded whole as
- * text/plain — never text/html, which makes Gemini report "truncated HTML" —
- * and the prompt only points at that file. Screenshots and images stay on the
+ * (~2.4M tokens seen). A member that does not fit is uploaded as text/plain —
+ * never text/html, which makes Gemini report "truncated HTML" — and the prompt
+ * only points at that file. A line longer than SOURCE_FOLD_CHARS is wrapped
+ * there; those newlines are not source. Screenshots and images stay on the
  * existing URI path.
  */
 export const MAX_ARCHIVE_TEXT_CHARS = 280_000;
 /** Per archive member. */
 export const MAX_ARCHIVE_MEMBER_TEXT_CHARS = MAX_TEXT_CHARS;
+/**
+ * Gemini quotes a normal HTML file and invents characters from a minified
+ * library uploaded as one enormous line. Fold only those long lines before the
+ * text/plain upload. The added newlines are not source; the note tells the model
+ * to omit them when quoting.
+ */
+export const SOURCE_FOLD_CHARS = 2_000;
 /**
  * Standalone text/HTML/CSS/JS (not inside a zip) previously had no budget and
  * could dump multi-MB base64 data-URIs into every grade call (~2.45M tokens).
@@ -253,8 +261,9 @@ export async function prepareFile(
       // A text/html URI or inline HTML part is not prompt text and makes Gemini
       // report "truncated HTML" / "styles.css was not attached".
       if (stageSourceOverflow && source.length > budget) {
-        const attached = await completeSourceMediaPart(file, source, label);
-        const note = completeSourceNote(file.name, source.length, raw.length, elideNote);
+        const folded = foldLongSourceLines(source);
+        const attached = await completeSourceMediaPart(file, folded.text, label);
+        const note = completeSourceNote(file.name, source.length, raw.length, elideNote, folded.folded);
         if (html) {
           const render = await htmlRenderAttachment(file, digest, siblings, label, stage);
           return {
@@ -761,6 +770,19 @@ async function embeddedDataUriParts(
   return parts;
 }
 
+/** Break a line Gemini cannot quote. Real newlines stay. Added breaks are not source. */
+function foldLongSourceLines(source: string): { text: string; folded: boolean } {
+  let folded = false;
+  const text = source.split('\n').map((line) => {
+    if (line.length <= SOURCE_FOLD_CHARS) return line;
+    folded = true;
+    const parts: string[] = [];
+    for (let i = 0; i < line.length; i += SOURCE_FOLD_CHARS) parts.push(line.slice(i, i + SOURCE_FOLD_CHARS));
+    return parts.join('\n');
+  }).join('\n');
+  return { text, folded };
+}
+
 /** Whole source as a plain-text file. The display name is forced to .txt so Gemini does not type it as HTML. */
 async function completeSourceMediaPart(file: SourceFile, source: string, label: string): Promise<MediaPart> {
   const bytes = Buffer.from(source, 'utf8');
@@ -774,9 +796,12 @@ async function completeSourceMediaPart(file: SourceFile, source: string, label: 
   });
 }
 
-function completeSourceNote(name: string, chars: number, rawChars: number, elideNote: string): string {
+function completeSourceNote(name: string, chars: number, rawChars: number, elideNote: string, folded: boolean): string {
   const size = chars === rawChars ? `${chars} characters` : `${chars} characters of source after eliding data: URI payloads from a ${rawChars} character file`;
-  return `${name}: COMPLETE SOURCE is the attached text file (${size}). Read every character of that file. It is the full source of ${name}, not an HTML render and not an excerpt. Do not say this file was truncated or not attached.${elideNote}`;
+  const foldNote = folded
+    ? ` Lines longer than ${SOURCE_FOLD_CHARS} characters were wrapped with a newline so they can be read. Those added newlines are not in the original file. When you quote, join the wrapped lines and omit the added newlines. Copy the characters after an exact anchor from this file. Do not finish an identifier or a function name from memory.`
+    : '';
+  return `${name}: COMPLETE SOURCE is the attached text file (${size}). Read every character of that file.${foldNote} It is the full source of ${name}, not an HTML render and not an excerpt. Do not say this file was truncated or not attached.${elideNote}`;
 }
 
 /** One prompt string per slice, each ≤ SEND_TEXT_CHARS, so tightenSendParts cannot drop the tail. */
