@@ -14,9 +14,12 @@ export function brainFromModelTag(tag: ModelTag | string | null | undefined): 'a
   return tag === 'carbon' ? 'carbon' : 'argon';
 }
 
-/** Operator paste shape: labeled Catalog fields joined with blank lines. */
-export function cookPromptFromFields(fields: readonly { label: string; text: string }[]): string {
+const COOK_PROMPT_SKIP_KEYS = new Set(['acceptanceCriteria', 'creatorAcceptanceCriteria']);
+
+/** Operator paste shape: labeled Catalog fields joined with blank lines. Criteria stay off the cook prompt. */
+export function cookPromptFromFields(fields: readonly { key?: string; label: string; text: string }[]): string {
   return fields
+    .filter((field) => !COOK_PROMPT_SKIP_KEYS.has(field.key ?? ''))
     .map((field) => {
       const label = field.label.trim();
       const text = field.text.trim();
