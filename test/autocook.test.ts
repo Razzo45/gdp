@@ -181,6 +181,17 @@ describe('cookPromptFromFields', () => {
   it('skips empty fields', () => {
     expect(cookPromptFromFields([{ label: 'X', text: '  ' }, { label: 'Y', text: 'Keep' }])).toBe('Y:\nKeep');
   });
+
+  it('omits acceptance criteria and still includes the task body', () => {
+    expect(
+      cookPromptFromFields([
+        { key: 'task', label: 'Task', text: 'Make a deck' },
+        { key: 'acceptanceCriteria', label: 'Acceptance criteria', text: '1. Cover page present' },
+        { key: 'creatorAcceptanceCriteria', label: 'Additional acceptance criteria', text: 'Logo stays in the safe area.' },
+        { key: 'generalInformation', label: 'General Information', text: 'Industry: design' },
+      ]),
+    ).toBe('Task:\nMake a deck\n\nGeneral Information:\nIndustry: design');
+  });
 });
 
 describe('ingestFilePlan', () => {
