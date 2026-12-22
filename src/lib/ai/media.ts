@@ -16,7 +16,7 @@ import { describeFileFacts, describeFileFactsAsync, factsCurrent, factsFullyMeas
 import { mediaPart, SEND_TEXT_CHARS, type MediaPart } from './gemini';
 import { officeBytesForRender, officeEmbeddedImages, officeManifest, officePreviewKind, officeTextDigest, type OfficeKind, type OfficePreviewKind } from './office';
 import { htmlVisualJudgeNote } from './htmlJudgeNote';
-import { DESKTOP, MAX_PAGE_HEIGHT, MOBILE, screenshotHtml, type HtmlShot } from './htmlShots';
+import { DESKTOP, HTML_CAPTURE_RECIPE, MAX_PAGE_HEIGHT, MOBILE, screenshotHtml, type HtmlShot } from './htmlShots';
 import { MAX_RENDERED_PAGES, rasterizePdfPages } from './pdfPages';
 
 export type { OfficePreviewKind };
@@ -119,8 +119,9 @@ export const SOURCE_FOLD_CHARS = 2_000;
 /**
  * Standalone text/HTML/CSS/JS (not inside a zip) previously had no budget and
  * could dump multi-MB base64 data-URIs into every grade call (~2.45M tokens).
- * Same order of magnitude as the archive total: one file must not alone exceed
- * the model input ceiling after elision.
+ * The prompt budget stays. HTML, CSS, JS, and SVG that do not fit are attached
+ * whole as text/plain, the same way an oversized zip member is. The attached
+ * file still counts toward the model input limit. data: URI payloads stay elided.
  */
 export const MAX_STANDALONE_TEXT_CHARS = MAX_ARCHIVE_TEXT_CHARS;
 
@@ -220,16 +221,21 @@ export async function prepareFile(
     // as text — split across SEND_TEXT_CHARS parts like HTML/CSS.
     const raw = Buffer.from(file.bytes).toString('utf8');
     const budget = typeof textLimit === 'number' && textLimit >= 0 ? textLimit : MAX_STANDALONE_TEXT_CHARS;
-    const limited = Math.min(budget, raw.length);
-    const text = raw.slice(0, limited);
-    const clipped = limited < raw.length;
-    const note = clipped
-      ? `SVG markup truncated to ${limited} of ${raw.length} chars for the archive text budget. Prefer a PNG/PDF sibling when present.`
-      : `SVG markup (${raw.length} chars, not rasterised). Gemini cannot accept image/svg+xml as media; read the markup or a PNG/PDF sibling.`;
-    if (text.length > SEND_TEXT_CHARS) {
-      return { ...base, delivery: 'text_digest', parts: [`${label}\n${facts}\n${note}`, ...sourceFileParts(file.name, text)] };
+    if (raw.length > budget) {
+      const folded = foldLongSourceLines(raw);
+      const attached = await completeSourceMediaPart(file, folded.text, label);
+      const note = completeSourceNote(file.name, raw.length, raw.length, '', folded.folded);
+      return {
+        ...base,
+        delivery: 'text_digest',
+        parts: [`${label}\n${facts}\nSVG markup is not sent as image/svg+xml. ${note}`, attached],
+      };
     }
-    return { ...base, delivery: 'text_digest', parts: [`${label}\n${facts}\n${note}\n--- markup ---\n${text}\n--- end ---`] };
+    const note = `SVG markup (${raw.length} chars, not rasterised). Gemini cannot accept image/svg+xml as media; read the markup or a PNG/PDF sibling.`;
+    if (raw.length > SEND_TEXT_CHARS) {
+      return { ...base, delivery: 'text_digest', parts: [`${label}\n${facts}\n${note}`, ...sourceFileParts(file.name, raw)] };
+    }
+    return { ...base, delivery: 'text_digest', parts: [`${label}\n${facts}\n${note}\n--- markup ---\n${raw}\n--- end ---`] };
   }
 
   if (NATIVE_MIME.test(mime) || /^(application\/(javascript|x-javascript|json))$/.test(mime)) {
@@ -237,6 +243,8 @@ export async function prepareFile(
       const raw = Buffer.from(file.bytes).toString('utf8');
       const html = mime === 'text/html' || /\.html?$/i.test(file.name);
       const css = mime === 'text/css' || /\.css$/i.test(file.name);
+      const script = /(?:java|ecma)script/.test(mime) || /\.(?:js|mjs|cjs|jsx|ts|tsx)$/i.test(file.name);
+      const gradedSource = html || css || script;
       // Embedded data: URIs (esp. base64 audio in a self-contained HTML) used to
       // be split into the grade prompt verbatim and blow past Gemini's ~1M input
       // limit (~2.45M tokens on a ~3.7MB color-page golden). Elide payloads in
@@ -257,10 +265,11 @@ export async function prepareFile(
           ? ` Elided ${elided.elidedCount} data: URI payload(s) from source text so base64 cannot blow the model token limit; audio/image payloads are attached as separate media parts when possible.`
           : '';
       const embedParts = await embeddedDataUriParts(elided.embeds, file.name, label, stage);
-      // Archive members that do not fit the prompt budget are a text/plain file.
-      // A text/html URI or inline HTML part is not prompt text and makes Gemini
-      // report "truncated HTML" / "styles.css was not attached".
-      if (stageSourceOverflow && source.length > budget) {
+      // HTML, CSS, and JS that do not fit the prompt budget are a text/plain file,
+      // including a standalone golden. A text/html URI or inline HTML part is not
+      // prompt text and makes Gemini report "truncated HTML" / "styles.css was not attached".
+      // The attached file still counts toward the model input limit.
+      if ((stageSourceOverflow || gradedSource) && source.length > budget) {
         const folded = foldLongSourceLines(source);
         const attached = await completeSourceMediaPart(file, folded.text, label);
         const note = completeSourceNote(file.name, source.length, raw.length, elideNote, folded.folded);
@@ -400,7 +409,7 @@ async function prepareOffice(file: SourceFile, kind: OfficePreviewKind, label: s
 }
 
 const RENDER_TOOL = 'libreoffice-pdf-v1';
-const HTML_SHOT_TOOL = 'chromium-shot-v1';
+const HTML_SHOT_TOOL = 'chromium-shot-v2';
 
 /** Desktop and phone screenshots of an HTML deliverable, taken at most once per content (page plus archive siblings). */
 async function htmlRenderAttachment(
@@ -418,7 +427,7 @@ async function htmlRenderAttachment(
         mime: shot.mime,
         sha256: sha256(shot.bytes),
         name: `${file.name.replace(/\.[a-z0-9]+$/i, '')}-${shot.view}.jpg`,
-        label: `${label} — ${shot.view === 'desktop' ? `desktop screenshot, ${DESKTOP.width}px wide` : `phone screenshot, ${MOBILE.width}px wide`}`,
+        label: `${label} — ${htmlShotLabel(shot.view)}`,
         stage,
       }),
     ),
@@ -427,23 +436,27 @@ async function htmlRenderAttachment(
     hasScreenshots: shots.length > 0,
     views: shots.length
       ? shots
-          .map((shot) =>
-            shot.view === 'desktop'
-              ? `desktop ${DESKTOP.width}px wide, full page up to ${MAX_PAGE_HEIGHT}px tall`
-              : `phone ${MOBILE.width}px wide, first screen`,
-          )
+          .map((shot) => htmlShotLabel(shot.view))
           .join('; ')
       : undefined,
   });
   return { note, parts };
 }
 
+function htmlShotLabel(view: HtmlShot['view']): string {
+  const after = view.endsWith('-after');
+  const phone = view.startsWith('mobile');
+  const size = phone ? `phone ${MOBILE.width}px wide, first screen` : `desktop ${DESKTOP.width}px wide, full page up to ${MAX_PAGE_HEIGHT}px tall`;
+  return after ? `${size}, after the start sequence` : `${size}, opening view`;
+}
+
 async function htmlScreenshots(file: SourceFile, digest: string, siblings: { name: string; bytes: Uint8Array }[]): Promise<HtmlShot[]> {
-  const key = siblings.length ? sha256([digest, ...siblings.map((row) => `${row.name}:${sha256(row.bytes)}`).sort()].join('\n')) : digest;
+  const siblingKey = siblings.length ? siblings.map((row) => `${row.name}:${sha256(row.bytes)}`).sort().join('\n') : '';
+  const key = sha256([HTML_CAPTURE_RECIPE, digest, siblingKey].join('\n'));
   const database = db();
-  const views = ['desktop', 'mobile'] as const;
+  const views = ['desktop', 'desktop-after', 'mobile', 'mobile-after'] as const;
   const cached = await database.select().from(derivatives).where(and(eq(derivatives.sourceSha256, key), inArray(derivatives.kind, views.map((view) => `html-${view}`))));
-  if (cached.length > 0) {
+  if (cached.some((row) => row.kind === 'html-desktop') && cached.some((row) => row.kind === 'html-mobile')) {
     const stored = await Promise.all(
       cached.map(async (row) => {
         const bytes = await getObject(row.storagePath);

@@ -8,7 +8,7 @@ import { allowedRenderUrl, safeRelativePath } from '@/domain/htmlRender';
 import { env } from '@/lib/env';
 
 export interface HtmlShot {
-  view: 'desktop' | 'mobile';
+  view: 'desktop' | 'desktop-after' | 'mobile' | 'mobile-after';
   mime: 'image/jpeg';
   bytes: Uint8Array;
 }
@@ -16,8 +16,11 @@ export interface HtmlShot {
 export const DESKTOP = { width: 1440, height: 900 };
 export const MOBILE = { width: 390, height: 844 };
 export const MAX_PAGE_HEIGHT = 4_500;
+/** Included in the derivative cache key so first-paint JPEGs are not reused. */
+export const HTML_CAPTURE_RECIPE = 'chromium-shot-v2 first choice-or-start click-to-play wait after-shot';
 const SETTLE_MS = 3_000;
 const LOAD_TIMEOUT_MS = 20_000;
+const MAX_START_CLICKS = 2;
 
 let browserPath: Promise<string | null> | null = null;
 let active = 0;
@@ -41,10 +44,12 @@ function chromiumPath(): Promise<string | null> {
 }
 
 /**
- * Screenshots an HTML deliverable the way a person would first see it: a
- * desktop page (capped height) and a phone's first screen. Siblings are the
- * other files of the same archive so relative CSS, scripts and images load.
- * Returns [] when no browser is installed or the page will not render.
+ * Screenshots an HTML deliverable: the opening desktop and phone views, then
+ * at most two fixed start clicks and one further screenshot of each view.
+ * The sequence can choose the first offered start choice, press a start or
+ * play control, or click a click-to-play canvas. It does not read the rubric
+ * and does not keep playing. Returns [] when no browser is installed or the
+ * page will not render.
  */
 export async function screenshotHtml(input: { name: string; bytes: Uint8Array; siblings?: { name: string; bytes: Uint8Array }[] }): Promise<HtmlShot[]> {
   const executablePath = await chromiumPath();
@@ -71,7 +76,7 @@ export async function screenshotHtml(input: { name: string; bytes: Uint8Array; s
     const root = pathToFileURL(dir + '/').href;
     const target = pathToFileURL(entryPath).href;
 
-    const shoot = async (view: HtmlShot['view']): Promise<HtmlShot | null> => {
+    const shoot = async (view: 'desktop' | 'mobile'): Promise<HtmlShot[]> => {
       const size = view === 'desktop' ? DESKTOP : MOBILE;
       const context = await browser.newContext({ viewport: size, deviceScaleFactor: 1, isMobile: view === 'mobile', hasTouch: view === 'mobile' });
       try {
@@ -80,16 +85,24 @@ export async function screenshotHtml(input: { name: string; bytes: Uint8Array; s
         await page.goto(target, { waitUntil: 'load', timeout: LOAD_TIMEOUT_MS });
         await page.waitForLoadState('networkidle', { timeout: 5_000 }).catch(() => undefined);
         await page.waitForTimeout(SETTLE_MS);
-        const height = view === 'desktop' ? await page.evaluate(() => Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0)) : size.height;
-        const bytes = await page.screenshot({
-          type: 'jpeg',
-          quality: 72,
-          ...(view === 'desktop' ? { fullPage: true, clip: { x: 0, y: 0, width: size.width, height: Math.max(size.height, Math.min(height, MAX_PAGE_HEIGHT)) } } : {}),
-          timeout: LOAD_TIMEOUT_MS,
-        });
-        return { view, mime: 'image/jpeg', bytes: new Uint8Array(bytes) };
+        const shots: HtmlShot[] = [];
+        const first = await capture(page, view, size);
+        if (first) shots.push(first);
+        let clicked = false;
+        for (let step = 1; step <= MAX_START_CLICKS; step += 1) {
+          const point = await page.evaluate(`(${START_CLICK_POINT})(${step})`).catch(() => null) as { x: number; y: number } | null;
+          if (!point) break;
+          await page.mouse.click(point.x, point.y);
+          await page.waitForTimeout(SETTLE_MS);
+          clicked = true;
+        }
+        if (clicked) {
+          const after = await capture(page, view === 'desktop' ? 'desktop-after' : 'mobile-after', size);
+          if (after) shots.push(after);
+        }
+        return shots;
       } catch {
-        return null;
+        return [];
       } finally {
         await context.close().catch(() => undefined);
       }
@@ -97,8 +110,7 @@ export async function screenshotHtml(input: { name: string; bytes: Uint8Array; s
 
     const shots: HtmlShot[] = [];
     for (const view of ['desktop', 'mobile'] as const) {
-      const shot = await shoot(view);
-      if (shot) shots.push(shot);
+      shots.push(...(await shoot(view)));
     }
     return shots;
   } finally {
@@ -108,3 +120,59 @@ export async function screenshotHtml(input: { name: string; bytes: Uint8Array; s
     waiting.shift()?.();
   }
 }
+
+async function capture(
+  page: { evaluate: (fn: () => number) => Promise<number>; screenshot: (opts: Record<string, unknown>) => Promise<Buffer> },
+  view: HtmlShot['view'],
+  size: { width: number; height: number },
+): Promise<HtmlShot | null> {
+  const desktop = view === 'desktop' || view === 'desktop-after';
+  const height = desktop ? await page.evaluate(() => Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0)) : size.height;
+  const bytes = await page.screenshot({
+    type: 'jpeg',
+    quality: 72,
+    ...(desktop ? { fullPage: true, clip: { x: 0, y: 0, width: size.width, height: Math.max(size.height, Math.min(height, MAX_PAGE_HEIGHT)) } } : {}),
+    timeout: LOAD_TIMEOUT_MS,
+  });
+  return { view, mime: 'image/jpeg', bytes: new Uint8Array(bytes) };
+}
+
+/**
+ * Runs in the page as source text. A bundled function can pick up a helper the
+ * page does not have, and the click is then skipped. Step 1 may choose the first
+ * start choice. Later steps only continue a start gate.
+ */
+const START_CLICK_POINT = `(step) => {
+  const visible = (el) => {
+    const rect = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    if (rect.width < 8 || rect.height < 8) return false;
+    if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) === 0) return false;
+    if (el.hidden) return false;
+    return rect.bottom > 0 && rect.right > 0 && rect.top < window.innerHeight && rect.left < window.innerWidth;
+  };
+  const textOf = (el) => (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim();
+  const skip = (el) => /\\b(pause|calibrat\\w*|close|cancel|back|mute|settings|resume|skip)\\b/i.test(textOf(el));
+  const center = (el) => {
+    const rect = el.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  };
+  const gateOpen = () => [...document.querySelectorAll('[role="dialog"], [aria-modal="true"], .overlay, .modal, .choices')].some((el) => visible(el));
+  if (step > 1 && !gateOpen() && !/click to (play|start)/i.test(document.body ? document.body.innerText : '')) return null;
+  if (step === 1) {
+    const choices = [...document.querySelectorAll('button.choice, .choices > button, .choices > [role="button"], [data-choice], [role="option"], [role="radio"]')].filter((el) => visible(el) && !skip(el));
+    if (choices.length >= 2) return center(choices[0]);
+  }
+  const controls = [...document.querySelectorAll('button, [role="button"], a, input[type="button"], input[type="submit"]')].filter((el) => visible(el) && !skip(el));
+  const start = controls.find((el) => /\\b(start|play|begin|continue|enter|launch)\\b|click to (play|start)|start loading/i.test(textOf(el)));
+  if (start) return center(start);
+  const prompt = [...document.querySelectorAll('body *')].find((el) => visible(el) && /click to (play|start)/i.test(textOf(el)) && textOf(el).length < 80);
+  const canvases = [...document.querySelectorAll('canvas')].filter(visible).sort((a, b) => {
+    const ar = a.getBoundingClientRect();
+    const br = b.getBoundingClientRect();
+    return br.width * br.height - ar.width * ar.height;
+  });
+  if (canvases[0] && (prompt || step === 1)) return center(canvases[0]);
+  if (prompt) return center(prompt);
+  return null;
+}`;

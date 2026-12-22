@@ -193,7 +193,7 @@ Rules:
   that file; answer No and say why.
 - Source files may arrive as several "part N/M" text blocks; together they are the
   whole file. A text file attached for an HTML, CSS, or JS member is that member's
-  complete source. Read every character of it. If that file's note says long lines
+  complete source, whether the file is standalone or inside a zip. Read every character of it. If that file's note says long lines
   were wrapped, those added newlines are not in the original source: omit them
   when you quote. When a statement asks for the characters that follow an exact
   string, copy those characters from the file. Do not finish an identifier or a

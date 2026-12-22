@@ -12,7 +12,7 @@ describe('autorater policy', () => {
   });
 
   it('treats an attached text file as the complete HTML, CSS, or JS source', () => {
-    expect(AUTORATER_SYSTEM).toMatch(/text file attached for an HTML, CSS, or JS member is that member's\s+complete source/);
+    expect(AUTORATER_SYSTEM).toMatch(/text file attached for an HTML, CSS, or JS member is that member's\s+complete source, whether the file is standalone or inside a zip/);
     expect(AUTORATER_SYSTEM).toMatch(/Do not describe that file as truncated\s+HTML/);
     expect(AUTORATER_SYSTEM).toMatch(/added newlines are not in the original/i);
     expect(AUTORATER_SYSTEM).toMatch(/Do not finish an identifier or a\s+function name from memory/);
