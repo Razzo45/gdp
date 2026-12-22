@@ -336,15 +336,84 @@ describe('prepareFile edge cases', () => {
     expect(audioParts.length).toBeGreaterThanOrEqual(8);
   });
 
-  it('caps a standalone HTML without data URIs at the standalone text budget', async () => {
+  it('attaches a standalone HTML past the prompt budget as a complete text file', async () => {
+    stagedPlain.files = [];
     const marker = 'END-OF-HUGE-STANDALONE-HTML';
     const body = `<!DOCTYPE html><html><body>${'<p>block</p>'.repeat(40_000)}<span>${marker}</span></body></html>`;
     expect(body.length).toBeGreaterThan(MAX_STANDALONE_TEXT_CHARS);
     const prepared = await prepareFile({ id: 'h', name: 'huge.html', mime: 'text/html', bytes: new TextEncoder().encode(body) }, 'CONSIDERED OUTPUT');
-    const text = tightenSendParts(prepared.parts).filter((part): part is string => typeof part === 'string').join('\n');
-    expect(text).toMatch(/Source truncated at/);
+    const text = gradeText(prepared.parts);
+    const staged = stagedPlain.files.find((file) => file.name === 'huge.html');
+    expect(prepared.delivery).toBe('native');
+    expect(staged?.mime).toBe('text/plain');
+    expect(staged?.text.replace(/\n/g, '')).toBe(body);
+    expect(staged?.text).toContain(marker);
+    expect(staged?.text.split('\n').every((line) => line.length <= 2_000)).toBe(true);
     expect(text).not.toContain(marker);
-    expect(text.length).toBeLessThan(MAX_STANDALONE_TEXT_CHARS * 2);
+    expect(text).not.toMatch(/Source truncated at/);
+    expect(text).toMatch(/COMPLETE SOURCE/);
+    expect(text.length).toBeLessThan(MAX_STANDALONE_TEXT_CHARS);
+    expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/html')).toBe(false);
+    expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'text/plain' && part.kind === 'uri')).toBe(true);
+  });
+
+  it('attaches standalone CSS and JS past the prompt budget as complete text files', async () => {
+    stagedPlain.files = [];
+    const cssMarker = 'END-OF-HUGE-STANDALONE-CSS';
+    const jsMarker = 'END-OF-HUGE-STANDALONE-JS';
+    const css = `${'div{margin:0}'.repeat(30_000)}\n${cssMarker}`;
+    const js = `${'const n=1;'.repeat(40_000)}\n${jsMarker}`;
+    expect(css.length).toBeGreaterThan(MAX_STANDALONE_TEXT_CHARS);
+    expect(js.length).toBeGreaterThan(MAX_STANDALONE_TEXT_CHARS);
+    const cssPrepared = await prepareFile({ id: 'c', name: 'huge.css', mime: 'text/css', bytes: new TextEncoder().encode(css) }, 'CONSIDERED OUTPUT');
+    const jsPrepared = await prepareFile({ id: 'j', name: 'huge.js', mime: 'text/javascript', bytes: new TextEncoder().encode(js) }, 'CONSIDERED OUTPUT');
+    const cssText = gradeText(cssPrepared.parts);
+    const jsText = gradeText(jsPrepared.parts);
+    expect(stagedPlain.files.find((file) => file.name === 'huge.css')?.text.replace(/\n/g, '')).toBe(css.replace(/\n/g, ''));
+    expect(stagedPlain.files.find((file) => file.name === 'huge.js')?.text.replace(/\n/g, '')).toBe(js.replace(/\n/g, ''));
+    expect(stagedPlain.files.find((file) => file.name === 'huge.css')?.text).toContain(cssMarker);
+    expect(stagedPlain.files.find((file) => file.name === 'huge.js')?.text).toContain(jsMarker);
+    expect(cssText).not.toContain(cssMarker);
+    expect(jsText).not.toContain(jsMarker);
+    expect(cssText).not.toMatch(/Source truncated at/);
+    expect(jsText).not.toMatch(/Source truncated at/);
+    expect(cssText).toMatch(/COMPLETE SOURCE/);
+    expect(jsText).toMatch(/COMPLETE SOURCE/);
+  });
+
+  it('attaches standalone SVG markup past the prompt budget as a complete text file', async () => {
+    stagedPlain.files = [];
+    const marker = 'END-OF-HUGE-STANDALONE-SVG';
+    const body = `<svg xmlns="http://www.w3.org/2000/svg">${'<rect width="1" height="1"/>'.repeat(20_000)}<title>${marker}</title></svg>`;
+    expect(body.length).toBeGreaterThan(MAX_STANDALONE_TEXT_CHARS);
+    const prepared = await prepareFile({ id: 'v', name: 'huge.svg', mime: 'image/svg+xml', bytes: new TextEncoder().encode(body) }, 'CONSIDERED OUTPUT');
+    const text = gradeText(prepared.parts);
+    const staged = stagedPlain.files.find((file) => file.name === 'huge.svg');
+    expect(staged?.mime).toBe('text/plain');
+    expect(staged?.text.replace(/\n/g, '')).toBe(body);
+    expect(staged?.text).toContain(marker);
+    expect(staged?.text.split('\n').every((line) => line.length <= 2_000)).toBe(true);
+    expect(text).not.toContain(marker);
+    expect(text).not.toMatch(/SVG markup truncated/);
+    expect(text).toMatch(/COMPLETE SOURCE/);
+    expect(prepared.parts.some((part) => typeof part !== 'string' && part.mime === 'image/svg+xml')).toBe(false);
+  });
+
+  it('still elides data: URI payloads when a standalone HTML is attached whole', async () => {
+    stagedPlain.files = [];
+    const marker = 'TAIL-AFTER-ELIDED-AUDIO';
+    const payload = Buffer.from(`voice-${'x'.repeat(220_000)}`).toString('base64');
+    const body = `<!DOCTYPE html><html><body><audio src="data:audio/mpeg;base64,${payload}"></audio>${'<p>block</p>'.repeat(40_000)}<span>${marker}</span></body></html>`;
+    expect(body.length).toBeGreaterThan(MAX_STANDALONE_TEXT_CHARS);
+    const prepared = await prepareFile({ id: 'h', name: 'voiced.html', mime: 'text/html', bytes: new TextEncoder().encode(body) }, 'CONSIDERED OUTPUT');
+    const text = gradeText(prepared.parts);
+    const staged = stagedPlain.files.find((file) => file.name === 'voiced.html');
+    expect(staged?.text).toContain(marker);
+    expect(staged?.text).toMatch(/data:audio\/mpeg;base64,<elided/);
+    expect(staged?.text).not.toContain(payload);
+    expect(text).not.toContain(payload.slice(0, 24));
+    expect(text).toMatch(/COMPLETE SOURCE/);
+    expect(text).toMatch(/Elided \d+ data: URI payload/i);
   });
 
   it('elides data: URIs from CSS inside a site zip as well', async () => {

@@ -19,4 +19,15 @@ describe('htmlVisualJudgeNote', () => {
     expect(note).toMatch(/Answer visual, canvas, WebGL, three\.js, animation, and gameplay statements No/i);
     expect(note).not.toMatch(/source only where the markup states them explicitly/i);
   });
+
+  it('counts screenshots taken after the start sequence as visible states', () => {
+    const note = htmlVisualJudgeNote({
+      hasScreenshots: true,
+      views: 'desktop first screen; desktop after start; phone first screen; phone after start',
+    });
+    expect(note).toMatch(/screenshots first/i);
+    expect(note).toMatch(/Yes only if it is visible in a screenshot/i);
+    expect(note).toMatch(/after (the )?start|later screenshot|screenshots taken after/i);
+    expect(note).not.toMatch(/States reached only by clicking, hovering, or later animation are not in these screenshots: answer those No/i);
+  });
 });
