@@ -5,9 +5,9 @@ import { db } from '@/db/client';
 import { stabilityAcceptances, stabilityFlipNotes, stabilityPasses, submissionEvents, submissions, type FlipNoteAction, type RubricStatement, type StabilityAcceptance, type StabilityFlipNote, type StabilityPass } from '@/db/schema';
 import type { DbOrTx } from '@/db/types';
 import { fileSetFingerprint } from '@/domain/fingerprint';
-import { stabilityGate, stabilityRunStale, stabilityStaleReason, type StabilityGate } from '@/domain/gates';
-import { holdsRubricSeat, type Actor } from '@/lib/auth/permissions';
-import { conflict, forbidden, invalid } from './errors';
+import { EVIDENCE_MIN_CHARS, scoreBreakdown, stabilityGate, stabilityRunStale, stabilityStaleReason, type StabilityGate } from '@/domain/gates';
+import { canRunStability, holdsRubricSeat, type Actor } from '@/lib/auth/permissions';
+import { conflict, forbidden, invalid, notFound } from './errors';
 import { listAiOutputs } from './files';
 import { submittedCalibration } from './review';
 import { currentRubric, statementsOf } from './rubric';
@@ -15,6 +15,7 @@ import { scheduleReap } from '@/lib/ai/reaper';
 import { scheduleWorkStatusSheet } from '@/lib/sheets/workStatus';
 import { handoffAfterContinue } from '@/domain/workState';
 import { getSubmission, recordEvent } from './submissions';
+import { jsonbSafe } from '@/domain/jsonbSafe';
 
 /**
  * Stability = three independent autorater passes over the AI output with the
@@ -153,6 +154,53 @@ export async function acceptStability(actor: Actor, submissionId: string, groupI
   });
   scheduleWorkStatusSheet(previous, await getSubmission(db(), submissionId));
   scheduleReap();
+}
+
+/**
+ * Correct the stored Yes/No and evidence for one statement on one stability
+ * pass. The autorater capture is left alone; this write is the stored truth
+ * after a person edits an outlier.
+ */
+export async function editStabilityPass(
+  actor: Actor,
+  submissionId: string,
+  input: { groupId: string; passIndex: number; statementId: string; verdict: boolean; evidence: string },
+): Promise<void> {
+  const evidence = input.evidence.trim();
+  if (evidence.length < EVIDENCE_MIN_CHARS) throw invalid(`An observation of at least ${EVIDENCE_MIN_CHARS} characters is required.`);
+  if (input.passIndex !== 1 && input.passIndex !== 2 && input.passIndex !== 3) throw invalid('Stability pass must be 1, 2, or 3.');
+  await db().transaction(async (tx) => {
+    const submission = await getSubmission(tx, submissionId);
+    if (!canRunStability(actor, submission)) throw forbidden('You do not hold the rubric seat on this task.');
+    const rubric = await currentRubric(tx, submissionId);
+    if (!rubric) throw conflict('There is no rubric.');
+    const view = await stabilityView(tx, rubric.id);
+    if (view.groupId !== input.groupId) throw conflict('A newer stability run exists.');
+    const statements = await statementsOf(tx, rubric.id);
+    if (!statements.some((statement) => statement.id === input.statementId)) throw notFound('The statement');
+    const pass = view.passes.find((row) => row.passIndex === input.passIndex);
+    if (!pass) throw notFound('The stability pass');
+    const answers = { ...pass.answers, [input.statementId]: input.verdict };
+    const nextEvidence = { ...pass.evidence, [input.statementId]: evidence };
+    const errors = { ...pass.errors };
+    delete errors[input.statementId];
+    const score = scoreBreakdown(answers, statements.map((statement) => statement.id));
+    await tx
+      .update(stabilityPasses)
+      .set({
+        answers: jsonbSafe(answers),
+        evidence: jsonbSafe(nextEvidence),
+        errors: jsonbSafe(errors),
+        scorePercent: Object.keys(errors).length ? null : score.percent,
+      })
+      .where(eq(stabilityPasses.id, pass.id));
+    await recordEvent(tx, submissionId, actor.id, 'stability_pass_edited', {
+      groupId: input.groupId,
+      passIndex: input.passIndex,
+      statementId: input.statementId,
+      verdict: input.verdict,
+    });
+  });
 }
 
 /** Record that the creator looked at a flip (or asked for a rewrite of that seat). */

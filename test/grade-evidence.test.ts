@@ -93,4 +93,59 @@ describe('grade evidence', () => {
     expect(mixedDeliverableNote(['only.html'])).toBeNull();
     expect(mixedDeliverableNote(['only.mp4'])).toBeNull();
   });
+
+  it('does not record an HTML runtime Yes that cites only a comment or a handler', () => {
+    expect(
+      rejectRecordedPass({
+        statement: 'Clicking the sound control plays the page audio.',
+        tag: 'Visual - Interaction',
+        evidence: 'A source comment says sound is enabled and the click handler calls setSoundEnabled.',
+        answer: 'Yes',
+        outputNames: ['index.html'],
+      }),
+    ).toBeTruthy();
+    expect(
+      rejectRecordedPass({
+        statement: 'A typed line stays inside the page.',
+        tag: 'Visual - Layout',
+        evidence: 'The wrap handler and auto-fit constants keep every line on the page.',
+        answer: 'Yes',
+        outputNames: ['journal.html'],
+      }),
+    ).toBeTruthy();
+  });
+
+  it('keeps an HTML runtime Yes that cites a screenshot from the page run', () => {
+    expect(
+      rejectRecordedPass({
+        statement: 'Clicking the sound control plays the page audio.',
+        tag: 'Visual - Interaction',
+        evidence: 'The later screenshot after using the sound control shows the playing state.',
+        answer: 'Yes',
+        outputNames: ['index.html'],
+      }),
+    ).toBeNull();
+  });
+
+  it('leaves a non-HTML deliverable on the current recorded-pass path', () => {
+    expect(
+      rejectRecordedPass({
+        statement: 'The clip shows a red title card.',
+        tag: 'Visual',
+        evidence: 'A source comment in the notes file says the title card is red.',
+        answer: 'Yes',
+        outputNames: ['clip.mp4'],
+      }),
+    ).toBeNull();
+    expect(
+      rejectRecordedPass({
+        statement: BEAM,
+        tag: 'Content - Semantics',
+        evidence:
+          'In the mp4, the beam points left at 00:01 and sweeps to the right by 00:03, while in the html the beam rotates counterclockwise (+Y) across the front.',
+        answer: 'Yes',
+        outputNames: PACK,
+      }),
+    ).toBe(SOURCE_DOES_NOT_PROVE_FILE);
+  });
 });

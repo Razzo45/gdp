@@ -184,6 +184,10 @@ Rules:
   constants are not an observation of a video, image, or screenshot sibling.
   Judge each file the statement names. Do not answer Yes when the evidence says
   the check failed or describes the opposite of the direction the statement names.
+  On an HTML deliverable, a Yes on a visual or runtime claim must rest on a
+  screenshot, a later frame, a runtime observation from the page run, or an
+  attached rendered file. Source, comments, constants, and the mere presence of
+  a handler or function may explain a No; they must not by themselves produce a Yes.
 - DEFECT_INVENTORY is a hint list, not a finding. Use a listed defect only when
   it actually falsifies THIS statement (the statement is about that fault). Never
   No a seat because an unrelated defect is listed. Never quote the inventory as

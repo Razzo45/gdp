@@ -24,10 +24,25 @@ describe('htmlVisualJudgeNote', () => {
     const note = htmlVisualJudgeNote({
       hasScreenshots: true,
       views: 'desktop first screen; desktop after start; phone first screen; phone after start',
+      usedPage: true,
+      laterFrames: true,
     });
     expect(note).toMatch(/screenshots first/i);
     expect(note).toMatch(/Yes only if it is visible in a screenshot/i);
-    expect(note).toMatch(/after (the )?start|later screenshot|screenshots taken after/i);
+    expect(note).toMatch(/after (the )?start|later screenshot|screenshots taken after|after using/i);
     expect(note).not.toMatch(/States reached only by clicking, hovering, or later animation are not in these screenshots: answer those No/i);
+  });
+
+  it('does not treat a later visual state as seen when capture never used the page', () => {
+    const note = htmlVisualJudgeNote({
+      hasScreenshots: true,
+      views: 'desktop first screen; phone first screen',
+      usedPage: false,
+      laterFrames: false,
+    });
+    expect(note).toMatch(/opening view|opening screenshot/i);
+    expect(note).toMatch(/later (?:visual )?state|later frame|after using/i);
+    expect(note).toMatch(/not (?:seen|visible|observed)|were not captured|cannot treat/i);
+    expect(note).toMatch(/comment|handler|source/i);
   });
 });

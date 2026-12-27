@@ -16,6 +16,10 @@ export const MOTION_NOT_OBSERVED =
 export const RUN_DISAGREES =
   'This run already says the delivered files are not the same scene, and this pass used source code to treat them as one, so it is not recorded.';
 
+/** An HTML visual or runtime Yes that never observed the page run. */
+export const HTML_RUNTIME_NOT_OBSERVED =
+  'A visual or runtime claim needs an observation from the page run or an attached rendered file. Source, comments, and handlers are not a pass.';
+
 const SOURCE_EXT = /\.(html?|css|js|mjs|svg)$/i;
 const RENDERED_EXT = /\.(mp4|m4v|mov|webm|mkv|png|jpe?g|gif|webp|pdf)$/i;
 
@@ -33,6 +37,14 @@ const SOURCE_TELL =
   /\b(?:code lines?|lines? \d{2,}\s*[-–]\s*\d{2,}|source code|defined in|explicitly (?:defines?|adds?|builds?|constructs?)|CONFIG|along \+Y|at t\s*=\s*\d+|BEAM_[A-Z0-9_]+)\b|\(\+Y\)/i;
 
 const HTML_RENDER_SEEN = /\b(?:screenshot|html render|rendered html|visible in the html)\b/i;
+
+const HTML_FILE = /\.html?$/i;
+
+const HTML_RUNTIME_CLAIM =
+  /\b(?:visible|shown|appears?|overflow|collid(?:e|es|ing)|collision|animat(?:e|es|ed|ion)|playback|typed|typing|submit(?:s|ted)?|export(?:s|ed)?|audio|sound|click(?:s|ed|ing)?|canvas|webgl|three\.?js|layout|overlap|wrap(?:s|ping)?|readable|screenshot|plays?|playing|later frame)\b/i;
+
+const HTML_OBSERVATION =
+  /\b(?:screenshot|html render|rendered html|visible in the html|later (?:screenshot|frame)|runtime observation|after using|after typing|after submit|opening (?:view|screenshot)|attached (?:mp4|video|image|render))\b/i;
 
 const MOTION_OVER_TIME = /\b(?:sweeps?|rotat(?:e|es|ing)|counter-?clockwise|clockwise|from start to)\b/i;
 
@@ -53,6 +65,20 @@ export function isRenderedFileName(name: string): boolean {
 
 export function mixedSourceAndRender(names: readonly string[]): boolean {
   return names.some(isSourceFileName) && names.some(isRenderedFileName);
+}
+
+function htmlConsidered(names: readonly string[]): boolean {
+  return names.some((name) => HTML_FILE.test(name));
+}
+
+function htmlVisualOrRuntimeClaim(statement: string, tag: string): boolean {
+  if (formatSeat(tag)) return false;
+  if (/\bvisual\b/i.test(tag)) return true;
+  return HTML_RUNTIME_CLAIM.test(statement);
+}
+
+function htmlObservationSeen(evidence: string): boolean {
+  return HTML_OBSERVATION.test(evidence);
 }
 
 /** Prompt line when the considered set mixes source and a rendered file. */
@@ -108,8 +134,17 @@ export function rejectRecordedPass(input: {
   if (input.answer !== 'Yes') return null;
   if (evidenceDeniesYes(input.statement, input.evidence)) return EVIDENCE_DENIES_PASS;
   if (formatSeat(input.tag)) return null;
-  if (!mixedSourceAndRender(input.outputNames)) return null;
+  const mixed = mixedSourceAndRender(input.outputNames);
   const both = statementRefersToAllOutputs(input.statement);
+  if (
+    htmlConsidered(input.outputNames) &&
+    htmlVisualOrRuntimeClaim(input.statement, input.tag) &&
+    !htmlObservationSeen(input.evidence) &&
+    !(mixed && both)
+  ) {
+    return HTML_RUNTIME_NOT_OBSERVED;
+  }
+  if (!mixed) return null;
   if (!both) return null;
   if (SOURCE_TELL.test(input.evidence) && !HTML_RENDER_SEEN.test(input.evidence)) return SOURCE_DOES_NOT_PROVE_FILE;
   if (MOTION_OVER_TIME.test(input.statement) && !HTML_RENDER_SEEN.test(input.evidence)) return MOTION_NOT_OBSERVED;

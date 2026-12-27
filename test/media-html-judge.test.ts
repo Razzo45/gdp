@@ -10,10 +10,15 @@ vi.mock('@/lib/ai/htmlShots', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/ai/htmlShots')>();
   return {
     ...actual,
-    screenshotHtml: async () => [
-      { view: 'desktop' as const, mime: 'image/jpeg' as const, bytes: jpeg },
-      { view: 'mobile' as const, mime: 'image/jpeg' as const, bytes: jpeg },
-    ],
+    screenshotHtml: async () => ({
+      shots: [
+        { view: 'desktop' as const, mime: 'image/jpeg' as const, bytes: jpeg },
+        { view: 'mobile' as const, mime: 'image/jpeg' as const, bytes: jpeg },
+      ],
+      usedPage: false,
+      laterFrames: false,
+      observation: '',
+    }),
   };
 });
 
@@ -57,5 +62,18 @@ describe('prepareFile HTML visual-first judge note', () => {
     expect(text).not.toMatch(/check the source for them/i);
     expect(text).not.toMatch(/judge text and structure from the source/i);
     expect(media.some((part) => 'mime' in part && part.mime === 'image/jpeg')).toBe(true);
+    expect(text).toMatch(/opening view|opening screenshot/i);
+    expect(text).toMatch(/not (?:seen|visible|observed)|were not captured|cannot treat/i);
+  });
+
+  it('does not attach an HTML runtime note to a non-HTML image deliverable', async () => {
+    const png = Uint8Array.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x00, 0x03, 0x00, 0x01, 0x00, 0x05, 0xfe, 0xd4, 0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]);
+    const prepared = await prepareFile({ id: 'p', name: 'still.png', mime: 'image/png', bytes: png }, 'CONSIDERED OUTPUT');
+    const text = prepared.parts.filter((part): part is string => typeof part === 'string').join('\n');
+    expect(text).not.toMatch(/screenshots first/i);
+    expect(text).not.toMatch(/start sequence|click-to-play/i);
+    expect(prepared.delivery).toBe('native');
   });
 });
