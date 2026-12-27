@@ -45,12 +45,14 @@ describe('HTML capture recipe', () => {
     expect(HTML_CAPTURE_RECIPE).toMatch(/first/i);
     expect(HTML_CAPTURE_RECIPE).toMatch(/choice|start/i);
     expect(HTML_CAPTURE_RECIPE).toMatch(/click-to-play|canvas/i);
+    expect(HTML_CAPTURE_RECIPE).toMatch(/type|fill|input/i);
+    expect(HTML_CAPTURE_RECIPE).toMatch(/submit|later/i);
   });
 });
 
 describe.skipIf(!(await browserInstalled()))('screenshotHtml start sequence', () => {
   it('keeps the first screen and opens the first choice on desktop and phone', async () => {
-    const shots = await screenshotHtml({
+    const { shots } = await screenshotHtml({
       name: 'index.html',
       bytes: page(`
         <div class="choices">
@@ -79,13 +81,13 @@ describe.skipIf(!(await browserInstalled()))('screenshotHtml start sequence', ()
   }, 120_000);
 
   it('clicks a start control and a click-to-play canvas', async () => {
-    const startShots = await screenshotHtml({
+    const startShots = (await screenshotHtml({
       name: 'start.html',
       bytes: page(`
         <button type="button" id="go">Start</button>
         <script>document.getElementById('go').onclick = () => { document.body.style.background = '#0a0'; document.getElementById('go').remove(); };</script>`),
-    });
-    const canvasShots = await screenshotHtml({
+    })).shots;
+    const canvasShots = (await screenshotHtml({
       name: 'play.html',
       bytes: page(`
         <canvas id="stage" width="320" height="240" style="display:block;margin:40px auto;background:#c00"></canvas>
@@ -93,11 +95,46 @@ describe.skipIf(!(await browserInstalled()))('screenshotHtml start sequence', ()
         <script>
           document.getElementById('stage').onclick = () => { document.body.style.background = '#0a0'; };
         </script>`),
-    });
+    })).shots;
     const started = startShots.find((shot) => shot.view === 'desktop-after');
     const played = canvasShots.find((shot) => shot.view === 'desktop-after');
     expect(started && played).toBeTruthy();
     expect((await centerColor(started!)).g).toBeGreaterThan(120);
     expect((await centerColor(played!)).g).toBeGreaterThan(120);
   }, 120_000);
+
+  it('fills a presented input, submits a non-start control, and captures a later playback frame', async () => {
+    const formShots = (await screenshotHtml({
+      name: 'form.html',
+      bytes: page(`
+        <form id="entry">
+          <textarea name="line" rows="2"></textarea>
+          <button type="submit">Write it</button>
+        </form>
+        <script>
+          document.getElementById('entry').onsubmit = (event) => {
+            event.preventDefault();
+            if (document.querySelector('textarea').value.trim()) {
+              document.body.style.background = '#0a0';
+              document.getElementById('entry').remove();
+            }
+          };
+        </script>`),
+    })).shots;
+    const laterShots = (await screenshotHtml({
+      name: 'later.html',
+      bytes: page(`
+        <p>playing</p>
+        <script>setTimeout(() => { document.body.style.background = '#0a0'; }, 5500);</script>`),
+    })).shots;
+    const formOpen = formShots.find((shot) => shot.view === 'desktop');
+    const formAfter = formShots.find((shot) => shot.view === 'desktop-after');
+    const laterOpen = laterShots.find((shot) => shot.view === 'desktop');
+    const laterFrame = laterShots.find((shot) => shot.view === 'desktop-later' || shot.view === 'desktop-after');
+    expect(formOpen && formAfter && laterOpen && laterFrame).toBeTruthy();
+    expect((await centerColor(formOpen!)).r).toBeGreaterThan(140);
+    expect((await centerColor(formAfter!)).g).toBeGreaterThan(120);
+    expect((await centerColor(laterOpen!)).r).toBeGreaterThan(140);
+    expect((await centerColor(laterFrame!)).g).toBeGreaterThan(120);
+  }, 180_000);
 });

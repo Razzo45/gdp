@@ -16,7 +16,7 @@ import { describeFileFacts, describeFileFactsAsync, factsCurrent, factsFullyMeas
 import { mediaPart, SEND_TEXT_CHARS, type MediaPart } from './gemini';
 import { officeBytesForRender, officeEmbeddedImages, officeManifest, officePreviewKind, officeTextDigest, type OfficeKind, type OfficePreviewKind } from './office';
 import { htmlVisualJudgeNote } from './htmlJudgeNote';
-import { DESKTOP, HTML_CAPTURE_RECIPE, MAX_PAGE_HEIGHT, MOBILE, screenshotHtml, type HtmlShot } from './htmlShots';
+import { DESKTOP, HTML_CAPTURE_RECIPE, MAX_PAGE_HEIGHT, MOBILE, screenshotHtml, type HtmlCapture, type HtmlShot } from './htmlShots';
 import { MAX_RENDERED_PAGES, rasterizePdfPages } from './pdfPages';
 
 export type { OfficePreviewKind };
@@ -409,7 +409,8 @@ async function prepareOffice(file: SourceFile, kind: OfficePreviewKind, label: s
 }
 
 const RENDER_TOOL = 'libreoffice-pdf-v1';
-const HTML_SHOT_TOOL = 'chromium-shot-v2';
+const HTML_SHOT_TOOL = 'chromium-shot-v3';
+const HTML_SHOT_VIEWS = ['desktop', 'desktop-after', 'desktop-later', 'mobile', 'mobile-after', 'mobile-later'] as const;
 
 /** Desktop and phone screenshots of an HTML deliverable, taken at most once per content (page plus archive siblings). */
 async function htmlRenderAttachment(
@@ -419,9 +420,9 @@ async function htmlRenderAttachment(
   label: string,
   stage: boolean | undefined,
 ): Promise<{ note: string; parts: MediaPart[] }> {
-  const shots = await htmlScreenshots(file, digest, siblings).catch(() => []);
+  const capture = await htmlScreenshots(file, digest, siblings).catch(() => ({ shots: [], usedPage: false, laterFrames: false, observation: '' }));
   const parts = await Promise.all(
-    shots.map((shot) =>
+    capture.shots.map((shot) =>
       mediaPart({
         bytes: shot.bytes,
         mime: shot.mime,
@@ -433,42 +434,64 @@ async function htmlRenderAttachment(
     ),
   );
   const note = htmlVisualJudgeNote({
-    hasScreenshots: shots.length > 0,
-    views: shots.length
-      ? shots
+    hasScreenshots: capture.shots.length > 0,
+    views: capture.shots.length
+      ? capture.shots
           .map((shot) => htmlShotLabel(shot.view))
           .join('; ')
       : undefined,
+    usedPage: capture.usedPage,
+    laterFrames: capture.laterFrames,
+    observation: capture.observation,
   });
   return { note, parts };
 }
 
 function htmlShotLabel(view: HtmlShot['view']): string {
-  const after = view.endsWith('-after');
   const phone = view.startsWith('mobile');
   const size = phone ? `phone ${MOBILE.width}px wide, first screen` : `desktop ${DESKTOP.width}px wide, full page up to ${MAX_PAGE_HEIGHT}px tall`;
-  return after ? `${size}, after the start sequence` : `${size}, opening view`;
+  if (view.endsWith('-later')) return `${size}, later playback frame`;
+  if (view.endsWith('-after')) return `${size}, after using the page`;
+  return `${size}, opening view`;
 }
 
-async function htmlScreenshots(file: SourceFile, digest: string, siblings: { name: string; bytes: Uint8Array }[]): Promise<HtmlShot[]> {
+function captureFromShots(shots: HtmlShot[], observation = ''): HtmlCapture {
+  return {
+    shots,
+    usedPage: shots.some((shot) => shot.view.endsWith('-after')),
+    laterFrames: shots.some((shot) => shot.view.endsWith('-later')),
+    observation,
+  };
+}
+
+async function htmlScreenshots(file: SourceFile, digest: string, siblings: { name: string; bytes: Uint8Array }[]): Promise<HtmlCapture> {
   const siblingKey = siblings.length ? siblings.map((row) => `${row.name}:${sha256(row.bytes)}`).sort().join('\n') : '';
   const key = sha256([HTML_CAPTURE_RECIPE, digest, siblingKey].join('\n'));
   const database = db();
-  const views = ['desktop', 'desktop-after', 'mobile', 'mobile-after'] as const;
-  const cached = await database.select().from(derivatives).where(and(eq(derivatives.sourceSha256, key), inArray(derivatives.kind, views.map((view) => `html-${view}`))));
+  const cached = await database.select().from(derivatives).where(and(eq(derivatives.sourceSha256, key), inArray(derivatives.kind, [...HTML_SHOT_VIEWS.map((view) => `html-${view}`), 'html-runtime'])));
   if (cached.some((row) => row.kind === 'html-desktop') && cached.some((row) => row.kind === 'html-mobile')) {
     const stored = await Promise.all(
-      cached.map(async (row) => {
-        const bytes = await getObject(row.storagePath);
-        return bytes && sha256(bytes) === row.sha256 ? { view: row.kind.replace('html-', '') as HtmlShot['view'], mime: 'image/jpeg' as const, bytes } : null;
-      }),
+      cached
+        .filter((row) => row.kind !== 'html-runtime')
+        .map(async (row) => {
+          const bytes = await getObject(row.storagePath);
+          return bytes && sha256(bytes) === row.sha256 ? { view: row.kind.replace('html-', '') as HtmlShot['view'], mime: 'image/jpeg' as const, bytes } : null;
+        }),
     );
     const usable = stored.filter((shot): shot is HtmlShot => shot !== null);
-    if (usable.length === cached.length) return views.flatMap((view) => usable.filter((shot) => shot.view === view));
+    const runtime = cached.find((row) => row.kind === 'html-runtime');
+    const runtimeBytes = runtime ? await getObject(runtime.storagePath) : null;
+    const observation = runtimeBytes && runtime && sha256(runtimeBytes) === runtime.sha256 ? Buffer.from(runtimeBytes).toString('utf8') : '';
+    if (usable.length === stored.length && usable.length > 0) {
+      return captureFromShots(
+        HTML_SHOT_VIEWS.flatMap((view) => usable.filter((shot) => shot.view === view)),
+        observation,
+      );
+    }
   }
 
-  const shots = await screenshotHtml({ name: file.name, bytes: file.bytes, siblings });
-  for (const shot of shots) {
+  const capture = await screenshotHtml({ name: file.name, bytes: file.bytes, siblings });
+  for (const shot of capture.shots) {
     const path = `derivatives/${key}-${shot.view}.jpg`;
     await putObject(path, shot.bytes, shot.mime);
     const row = { storagePath: path, mime: shot.mime, size: shot.bytes.byteLength, sha256: sha256(shot.bytes), tool: HTML_SHOT_TOOL };
@@ -477,7 +500,17 @@ async function htmlScreenshots(file: SourceFile, digest: string, siblings: { nam
       .values({ sourceSha256: key, kind: `html-${shot.view}`, ...row })
       .onConflictDoUpdate({ target: [derivatives.sourceSha256, derivatives.kind], set: row });
   }
-  return shots;
+  if (capture.observation) {
+    const bytes = new TextEncoder().encode(capture.observation);
+    const path = `derivatives/${key}-runtime.txt`;
+    await putObject(path, bytes, 'text/plain');
+    const row = { storagePath: path, mime: 'text/plain', size: bytes.byteLength, sha256: sha256(bytes), tool: HTML_SHOT_TOOL };
+    await database
+      .insert(derivatives)
+      .values({ sourceSha256: key, kind: 'html-runtime', ...row })
+      .onConflictDoUpdate({ target: [derivatives.sourceSha256, derivatives.kind], set: row });
+  }
+  return capture;
 }
 
 /** PDF render of an Office file, converted at most once per source hash. */
